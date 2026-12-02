@@ -1,0 +1,48 @@
+# PeerShare
+
+Lightweight peer-to-peer screen sharing for small groups (up to ~5 people), with no server of its own.
+
+- Pick a nickname and a room name; everyone who types the same room name meets there.
+- Several people can share at the same time; every share shows up as a tile.
+- Video goes directly between computers (WebRTC via [str0m](https://github.com/algesten/str0m), DTLS/SRTP encrypted).
+- Rooms are found through public Nostr relays. Signaling messages are encrypted with a key derived from the room name and use an ephemeral event kind, so relays neither read nor store them.
+- The screen is encoded once (H.264, screen-content mode) and the same packets go to every viewer.
+
+## Download
+
+Grab the binary for your system from the [latest release](../../releases/latest):
+
+- **Windows**: `peer-share-windows-x86_64.exe` — just run it.
+- **Linux**: `peer-share-linux-x86_64` — `chmod +x` and run. Needs PipeWire and a desktop with the XDG ScreenCast portal (GNOME, KDE, …).
+
+## Quality presets
+
+| Preset | Max size | FPS | Bitrate cap |
+|---|---|---|---|
+| 720p 30fps · text | 1280x720 | 30 | 1.5 Mbps |
+| 1080p 30fps · text | 1920x1080 | 30 | 3 Mbps |
+| 720p 60fps · motion | 1280x720 | 60 | 4 Mbps |
+
+Each sharer uploads one stream per viewer, so 1080p30 to 4 viewers needs roughly 12 Mbps of upload.
+
+## Known limitations
+
+- No TURN relay: peers behind strict NATs (some mobile or corporate networks) may fail to connect.
+- No audio yet; bitrate does not adapt to network conditions yet.
+- Software H.264 encoding: 1080p60 is not offered until hardware encoding lands.
+
+## Building
+
+```sh
+# Fedora: sudo dnf install pipewire-devel clang-devel
+# Ubuntu: sudo apt install libpipewire-0.3-dev libclang-dev pkg-config
+cargo build --release
+```
+
+Windows builds with the stable MSVC toolchain, no extra dependencies.
+
+The network end-to-end test talks to the public relays, so it is opt-in:
+
+```sh
+cargo test --release -- --ignored
+```

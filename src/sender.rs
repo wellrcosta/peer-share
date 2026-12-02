@@ -1,0 +1,275 @@
+//! Local share: capture -> scale -> H.264 encode once -> network (same packets for every viewer).
+
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use openh264::OpenH264API;
+use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, UsageType};
+use openh264::formats::{BgraSliceU8, YUVBuffer};
+
+use crate::capture::{self, CaptureHandle, Frame};
+use crate::net::{NetCommand, NetHandle};
+use crate::room::Shared;
+
+const STATS_WINDOW: Duration = Duration::from_secs(1);
+/// Safety net so a viewer that missed every keyframe request still recovers.
+const KEYFRAME_INTERVAL_SECS: u32 = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// ponytail: software H.264 tops out around 1080p30 for scrolling text (~12 ms/frame),
+// so 60fps is 720p. Add a 1080p60 preset once hardware encoding exists.
+pub enum Quality {
+    Text720,
+    Text1080,
+    Motion720,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::Text720, Quality::Text1080, Quality::Motion720];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Text720 => "720p 30fps · text",
+            Quality::Text1080 => "1080p 30fps · text",
+            Quality::Motion720 => "720p 60fps · motion",
+        }
+    }
+
+    fn max_size(self) -> (u32, u32) {
+        match self {
+            Quality::Text720 | Quality::Motion720 => (1280, 720),
+            Quality::Text1080 => (1920, 1080),
+        }
+    }
+
+    fn fps(self) -> u32 {
+        match self {
+            Quality::Motion720 => 60,
+            _ => 30,
+        }
+    }
+
+    fn bitrate_bps(self) -> u32 {
+        match self {
+            Quality::Text720 => 1_500_000,
+            Quality::Text1080 => 3_000_000,
+            Quality::Motion720 => 4_000_000,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct SendStats {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub kbps: f32,
+    pub prepare_ms: f32,
+    pub encode_ms: f32,
+}
+
+/// A running share. Dropping it stops capture, which ends the encoder thread.
+pub struct Share {
+    _capture: CaptureHandle,
+}
+
+impl Share {
+    pub fn start(shared: Arc<Shared>, net: NetHandle) -> Share {
+        // Capacity 1 + drop-when-full in capture = always encode the newest frame.
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(1);
+        let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
+
+        let error_shared = shared.clone();
+        let capture = capture::start(frame_tx, recycle_rx, move |error| {
+            error_shared.update(|view| view.status = error);
+        });
+
+        thread::Builder::new()
+            .name("encoder".into())
+            .spawn(move || {
+                let result = run_encoder(frame_rx, recycle_tx, &shared, &net);
+                net.send(NetCommand::SetSharing(false));
+                shared.update(|view| {
+                    view.sharing = false;
+                    view.send_stats = SendStats::default();
+                    if let Err(error) = result {
+                        view.status = format!("Encoder error: {error:#}");
+                    }
+                });
+            })
+            .expect("failed to spawn encoder thread");
+
+        Share { _capture: capture }
+    }
+}
+
+struct EncoderState {
+    encoder: Encoder,
+    yuv: YUVBuffer,
+    width: u32,
+    height: u32,
+    quality: Quality,
+}
+
+impl EncoderState {
+    fn new(width: u32, height: u32, quality: Quality) -> Result<Self> {
+        let config = EncoderConfig::new()
+            .usage_type(UsageType::ScreenContentRealTime)
+            .bitrate(BitRate::from_bps(quality.bitrate_bps()))
+            .max_frame_rate(FrameRate::from_hz(quality.fps() as f32))
+            .intra_frame_period(IntraFramePeriod::from_num_frames(quality.fps() * KEYFRAME_INTERVAL_SECS))
+            .skip_frames(true)
+            // Unsupported for screen content; disabling avoids an encoder warning per init.
+            .adaptive_quantization(false)
+            .background_detection(false);
+        Ok(Self {
+            encoder: Encoder::with_api_config(OpenH264API::from_source(), config)?,
+            yuv: YUVBuffer::new(width as usize, height as usize),
+            width,
+            height,
+            quality,
+        })
+    }
+
+    fn matches(&self, width: u32, height: u32, quality: Quality) -> bool {
+        self.width == width && self.height == height && self.quality == quality
+    }
+}
+
+#[derive(Default)]
+struct StatsWindow {
+    started: Option<Instant>,
+    frames: u32,
+    bytes: usize,
+    prepare: Duration,
+    encode: Duration,
+}
+
+impl StatsWindow {
+    fn record(&mut self, bytes: usize, prepare: Duration, encode: Duration) {
+        self.started.get_or_insert_with(Instant::now);
+        self.frames += 1;
+        self.bytes += bytes;
+        self.prepare += prepare;
+        self.encode += encode;
+    }
+
+    /// Returns finished stats once per window.
+    fn take_if_due(&mut self, width: u32, height: u32) -> Option<SendStats> {
+        let elapsed = self.started?.elapsed();
+        if elapsed < STATS_WINDOW || self.frames == 0 {
+            return None;
+        }
+        let secs = elapsed.as_secs_f32();
+        let frames = self.frames as f32;
+        let stats = SendStats {
+            width,
+            height,
+            fps: frames / secs,
+            kbps: self.bytes as f32 * 8.0 / 1000.0 / secs,
+            prepare_ms: self.prepare.as_secs_f32() * 1000.0 / frames,
+            encode_ms: self.encode.as_secs_f32() * 1000.0 / frames,
+        };
+        *self = Self::default();
+        Some(stats)
+    }
+}
+
+fn run_encoder(frames: Receiver<Frame>, recycle: Sender<Vec<u8>>, shared: &Shared, net: &NetHandle) -> Result<()> {
+    let mut encoder: Option<EncoderState> = None;
+    let mut resizer = Resizer::new();
+    let mut scaled = Vec::new();
+    let mut last_encoded: Option<Instant> = None;
+    let mut stats = StatsWindow::default();
+
+    for frame in frames {
+        let quality = *shared.quality.lock().unwrap();
+        let min_interval = Duration::from_secs(1) / quality.fps();
+        if last_encoded.is_some_and(|at| at.elapsed() < min_interval) {
+            let _ = recycle.send(frame.data);
+            continue;
+        }
+        last_encoded = Some(Instant::now());
+
+        let prepare_start = Instant::now();
+        let (width, height) = target_size(frame.width, frame.height, quality);
+        let pixels = scale_frame(&mut resizer, &frame, width, height, &mut scaled)?;
+
+        if !encoder.as_ref().is_some_and(|e| e.matches(width, height, quality)) {
+            encoder = Some(EncoderState::new(width, height, quality)?);
+        }
+        let state = encoder.as_mut().expect("encoder initialized above");
+        state.yuv.read_bgra8(BgraSliceU8::new(pixels, (width as usize, height as usize)));
+        let _ = recycle.send(frame.data);
+        let prepare_time = prepare_start.elapsed();
+
+        if shared.keyframe_wanted.swap(false, Ordering::Relaxed) {
+            state.encoder.force_intra_frame();
+        }
+        let encode_start = Instant::now();
+        let packet = state.encoder.encode(&state.yuv)?.to_vec();
+        let encode_time = encode_start.elapsed();
+        if packet.is_empty() {
+            continue; // rate control skipped this frame
+        }
+
+        stats.record(packet.len(), prepare_time, encode_time);
+        net.send(NetCommand::Video(packet.into()));
+
+        if let Some(window) = stats.take_if_due(width, height) {
+            shared.update(|view| {
+                view.send_stats = window;
+                view.status.clear();
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Fits the source inside the preset's box, keeping aspect ratio, never upscaling.
+/// H.264 with 4:2:0 chroma needs even dimensions.
+fn target_size(width: u32, height: u32, quality: Quality) -> (u32, u32) {
+    let (max_width, max_height) = quality.max_size();
+    let scale = f64::min(1.0, f64::min(max_width as f64 / width as f64, max_height as f64 / height as f64));
+    let even = |value: f64| ((value as u32) & !1).max(2);
+    (even(width as f64 * scale), even(height as f64 * scale))
+}
+
+/// Returns the pixels to encode: the frame itself when no scaling is needed, `scaled` otherwise.
+fn scale_frame<'a>(
+    resizer: &mut Resizer,
+    frame: &'a Frame,
+    width: u32,
+    height: u32,
+    scaled: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
+    if frame.width == width && frame.height == height {
+        return Ok(&frame.data);
+    }
+    let source = ImageRef::new(frame.width, frame.height, &frame.data, PixelType::U8x4)?;
+    scaled.resize(width as usize * height as usize * 4, 0);
+    let mut target = Image::from_slice_u8(width, height, scaled, PixelType::U8x4)?;
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    resizer.resize(&source, &mut target, &options)?;
+    Ok(scaled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_size_fits_box_keeps_aspect_and_is_even() {
+        assert_eq!(target_size(2560, 1440, Quality::Text1080), (1920, 1080));
+        assert_eq!(target_size(2560, 1600, Quality::Text1080), (1728, 1080));
+        assert_eq!(target_size(1366, 768, Quality::Text1080), (1366, 768)); // no upscale
+        assert_eq!(target_size(1365, 767, Quality::Text1080), (1364, 766)); // even
+        assert_eq!(target_size(3840, 2160, Quality::Text720), (1280, 720));
+    }
+}

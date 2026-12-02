@@ -1,0 +1,218 @@
+// Release builds on Windows open no console window next to the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod capture;
+mod net;
+mod receiver;
+mod room;
+mod sender;
+mod signaling;
+mod stun;
+
+use std::collections::HashMap;
+
+use eframe::egui;
+
+use room::{DecodedFrame, Room};
+use sender::Quality;
+use signaling::PeerId;
+
+const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(245, 165, 36);
+const TILE_GAP: f32 = 6.0;
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("PeerShare")
+            .with_inner_size([1280.0, 800.0]),
+        ..Default::default()
+    };
+    eframe::run_native("PeerShare", options, Box::new(|_| Ok(Box::new(App::default()))))
+}
+
+struct App {
+    nick: String,
+    room_name: String,
+    quality: Quality,
+    room: Option<Room>,
+    textures: HashMap<PeerId, egui::TextureHandle>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            nick: String::new(),
+            room_name: String::new(),
+            quality: Quality::Text1080,
+            room: None,
+            textures: HashMap::new(),
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.room.is_none() {
+            egui::CentralPanel::default().show(ui, |ui| self.join_form(ui));
+            return;
+        }
+        self.upload_frames(ui.ctx());
+        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.stage(ui));
+    }
+}
+
+impl App {
+    fn join_form(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.25);
+            ui.heading("PeerShare");
+            ui.add_space(12.0);
+            let nick = ui.add(egui::TextEdit::singleline(&mut self.nick).hint_text("Nickname").char_limit(24));
+            let room = ui.add(egui::TextEdit::singleline(&mut self.room_name).hint_text("Room").char_limit(64));
+            let pressed_enter = (nick.lost_focus() || room.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let ready = !self.nick.trim().is_empty() && !self.room_name.trim().is_empty();
+            let clicked = ui.add_enabled(ready, egui::Button::new("Join")).clicked();
+            if ready && (clicked || pressed_enter) {
+                let room = Room::join(
+                    ui.ctx().clone(),
+                    self.room_name.trim().to_owned(),
+                    self.nick.trim().to_owned(),
+                    self.quality,
+                );
+                self.room = Some(room);
+            }
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let Some(room) = &mut self.room else { return };
+        let mut leave = false;
+        ui.horizontal(|ui| {
+            ui.strong(&room.name);
+            ui.separator();
+
+            let (sharing, people, status, stats) = {
+                let view = room.shared.view.lock().unwrap();
+                let people: Vec<String> = view
+                    .peers
+                    .values()
+                    .map(|peer| match (peer.nick.is_empty(), peer.connected) {
+                        (true, _) => "…".to_owned(),
+                        (false, true) => peer.nick.clone(),
+                        (false, false) => format!("{} (connecting)", peer.nick),
+                    })
+                    .collect();
+                (view.sharing, people, view.status.clone(), view.send_stats.clone())
+            };
+            let mut names = vec![format!("{} (you)", self.nick.trim())];
+            names.extend(people);
+            ui.label(names.join(" · "));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                leave = ui.button("Leave").clicked();
+                if ui.button(if sharing { "Stop sharing" } else { "Share screen" }).clicked() {
+                    if sharing { room.stop_share() } else { room.start_share() }
+                }
+                let before = self.quality;
+                egui::ComboBox::from_id_salt("quality")
+                    .selected_text(self.quality.label())
+                    .show_ui(ui, |ui| {
+                        for quality in Quality::ALL {
+                            ui.selectable_value(&mut self.quality, quality, quality.label());
+                        }
+                    });
+                if self.quality != before {
+                    room.set_quality(self.quality);
+                }
+                if sharing && stats.fps > 0.0 {
+                    ui.label(format!(
+                        "{}x{} · {:.0} fps · {:.0} kbps · encode {:.1} ms",
+                        stats.width,
+                        stats.height,
+                        stats.fps,
+                        stats.kbps,
+                        stats.prepare_ms + stats.encode_ms
+                    ));
+                }
+                if !status.is_empty() {
+                    ui.colored_label(WARNING_COLOR, status);
+                }
+            });
+        });
+        if leave {
+            self.room = None;
+            self.textures.clear();
+        }
+    }
+
+    /// Moves newly decoded frames into GPU textures and drops textures of peers no longer sharing.
+    fn upload_frames(&mut self, ctx: &egui::Context) {
+        let Some(room) = &self.room else { return };
+        let mut fresh: Vec<(PeerId, DecodedFrame)> = Vec::new();
+        {
+            let mut view = room.shared.view.lock().unwrap();
+            self.textures.retain(|id, _| view.peers.get(id).is_some_and(|peer| peer.sharing && peer.connected));
+            for (id, peer) in &mut view.peers {
+                if let Some(frame) = peer.frame.take() {
+                    fresh.push((id.clone(), frame));
+                }
+            }
+        }
+        for (id, frame) in fresh {
+            let image = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            match self.textures.get_mut(&id) {
+                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    let texture = ctx.load_texture(format!("peer-{id}"), image, egui::TextureOptions::LINEAR);
+                    self.textures.insert(id, texture);
+                }
+            }
+        }
+    }
+
+    fn stage(&self, ui: &mut egui::Ui) {
+        let Some(room) = &self.room else { return };
+        if self.textures.is_empty() {
+            ui.centered_and_justified(|ui| ui.label("Nobody is sharing yet."));
+            return;
+        }
+        let nicks: HashMap<PeerId, String> = {
+            let view = room.shared.view.lock().unwrap();
+            view.peers.iter().map(|(id, peer)| (id.clone(), peer.nick.clone())).collect()
+        };
+
+        let mut tiles: Vec<(&PeerId, &egui::TextureHandle)> = self.textures.iter().collect();
+        tiles.sort_by_key(|(id, _)| *id);
+        let columns = (tiles.len() as f32).sqrt().ceil() as usize;
+        let rows = tiles.len().div_ceil(columns);
+        let area = ui.available_rect_before_wrap();
+        let tile_size = egui::vec2(
+            (area.width() - TILE_GAP * (columns - 1) as f32) / columns as f32,
+            (area.height() - TILE_GAP * (rows - 1) as f32) / rows as f32,
+        );
+
+        for (index, (id, texture)) in tiles.into_iter().enumerate() {
+            let cell = egui::vec2((index % columns) as f32, (index / columns) as f32);
+            let min = area.min + cell * (tile_size + egui::vec2(TILE_GAP, TILE_GAP));
+            let rect = egui::Rect::from_min_size(min, tile_size);
+            ui.painter().rect_filled(rect, 4.0, egui::Color32::BLACK);
+            let image_rect = fit_rect(texture.resolution_vec2(), rect);
+            egui::Image::new(texture).paint_at(ui, image_rect);
+            let nick = nicks.get(id).map_or("…", String::as_str);
+            ui.painter().text(
+                rect.min + egui::vec2(8.0, 6.0),
+                egui::Align2::LEFT_TOP,
+                nick,
+                egui::FontId::proportional(14.0),
+                egui::Color32::WHITE,
+            );
+        }
+    }
+}
+
+/// Largest rect with the image's aspect ratio that fits centered inside `container`.
+fn fit_rect(image: egui::Vec2, container: egui::Rect) -> egui::Rect {
+    let scale = f32::min(container.width() / image.x, container.height() / image.y);
+    egui::Rect::from_center_size(container.center(), image * scale)
+}

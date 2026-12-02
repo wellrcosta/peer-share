@@ -1,0 +1,115 @@
+//! Minimal STUN (RFC 5389) Binding client: asks a public server which address:port
+//! our UDP socket appears as from the internet (the "server reflexive" address).
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+use tokio::net::UdpSocket;
+
+const MAGIC_COOKIE: u32 = 0x2112_A442;
+const BINDING_REQUEST: u16 = 0x0001;
+const BINDING_SUCCESS: u16 = 0x0101;
+const XOR_MAPPED_ADDRESS: u16 = 0x0020;
+const HEADER_LEN: usize = 20;
+
+pub const SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+
+/// Returns our public address, or None if no server answered in time.
+pub async fn discover(socket: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
+    let transaction_id: [u8; 12] = std::array::from_fn(|i| (std::process::id() as u8).wrapping_add(i as u8 * 31));
+    let request = binding_request(transaction_id);
+
+    for server in SERVERS {
+        let Ok(mut addrs) = tokio::net::lookup_host(server).await else { continue };
+        let Some(addr) = addrs.find(SocketAddr::is_ipv4) else { continue };
+        let _ = socket.send_to(&request, addr).await;
+    }
+
+    let mut buf = [0u8; 512];
+    tokio::time::timeout(timeout, async {
+        loop {
+            let (len, _) = socket.recv_from(&mut buf).await.ok()?;
+            if let Some(addr) = parse_binding_response(&buf[..len], transaction_id) {
+                return Some(addr);
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn binding_request(transaction_id: [u8; 12]) -> [u8; HEADER_LEN] {
+    let mut message = [0u8; HEADER_LEN];
+    message[0..2].copy_from_slice(&BINDING_REQUEST.to_be_bytes());
+    // bytes 2..4: attribute length = 0
+    message[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+    message[8..20].copy_from_slice(&transaction_id);
+    message
+}
+
+fn parse_binding_response(message: &[u8], transaction_id: [u8; 12]) -> Option<SocketAddr> {
+    if message.len() < HEADER_LEN
+        || u16::from_be_bytes([message[0], message[1]]) != BINDING_SUCCESS
+        || message[4..8] != MAGIC_COOKIE.to_be_bytes()
+        || message[8..20] != transaction_id
+    {
+        return None;
+    }
+
+    let mut attributes = &message[HEADER_LEN..];
+    while attributes.len() >= 4 {
+        let kind = u16::from_be_bytes([attributes[0], attributes[1]]);
+        let len = u16::from_be_bytes([attributes[2], attributes[3]]) as usize;
+        let value = attributes.get(4..4 + len)?;
+        if kind == XOR_MAPPED_ADDRESS {
+            return parse_xor_mapped_address(value, transaction_id);
+        }
+        let padded = (len + 3) & !3; // attributes are 32-bit aligned
+        attributes = attributes.get(4 + padded..)?;
+    }
+    None
+}
+
+fn parse_xor_mapped_address(value: &[u8], transaction_id: [u8; 12]) -> Option<SocketAddr> {
+    let family = *value.get(1)?;
+    let port = u16::from_be_bytes([*value.get(2)?, *value.get(3)?]) ^ (MAGIC_COOKIE >> 16) as u16;
+    let ip = match family {
+        0x01 => {
+            let raw = u32::from_be_bytes(value.get(4..8)?.try_into().ok()?);
+            IpAddr::V4(Ipv4Addr::from(raw ^ MAGIC_COOKIE))
+        }
+        0x02 => {
+            let mut key = [0u8; 16];
+            key[..4].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+            key[4..].copy_from_slice(&transaction_id);
+            let raw: [u8; 16] = value.get(4..20)?.try_into().ok()?;
+            IpAddr::V6(Ipv6Addr::from(std::array::from_fn::<u8, 16, _>(|i| raw[i] ^ key[i])))
+        }
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_xor_mapped_ipv4_response() {
+        let transaction_id = [7u8; 12];
+        let public = SocketAddr::from(([203, 0, 113, 9], 54321));
+
+        let mut response = binding_request(transaction_id).to_vec();
+        response[0..2].copy_from_slice(&BINDING_SUCCESS.to_be_bytes());
+        response[2..4].copy_from_slice(&12u16.to_be_bytes());
+        response.extend_from_slice(&XOR_MAPPED_ADDRESS.to_be_bytes());
+        response.extend_from_slice(&8u16.to_be_bytes());
+        response.extend_from_slice(&[0, 0x01]);
+        response.extend_from_slice(&(54321u16 ^ (MAGIC_COOKIE >> 16) as u16).to_be_bytes());
+        response.extend_from_slice(&(u32::from(Ipv4Addr::new(203, 0, 113, 9)) ^ MAGIC_COOKIE).to_be_bytes());
+
+        assert_eq!(parse_binding_response(&response, transaction_id), Some(public));
+        assert_eq!(parse_binding_response(&response, [8u8; 12]), None);
+    }
+}
