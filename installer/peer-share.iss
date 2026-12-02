@@ -17,6 +17,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 UninstallDisplayIcon={app}\peer-share.exe
 WizardStyle=modern
+SetupIconFile=..\assets\icon.ico
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
