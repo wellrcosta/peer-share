@@ -4,6 +4,9 @@ Lightweight peer-to-peer screen sharing for small groups (up to ~5 people), with
 
 - Pick a nickname and a room name; everyone who types the same room name meets there.
 - Several people can share at the same time; every share shows up as a tile.
+- Voice chat: turn the microphone on from the toolbar (noise suppression included; use headphones, there is no echo cancellation).
+- Share your computer's sound along with the screen, or untick **Share audio** to share the picture only. PeerShare's own playback is never captured, so nobody hears themselves echoed.
+- In the people panel, mute anyone's voice or shared sound separately and set their volume.
 - While sharing, the toolbar says so; tick **Preview** to see a small copy of what you send.
 - Checks for new releases on start; installed Windows copies update with one click.
 - Click a tile to watch that share alone (click again to go back); F11 toggles fullscreen.
@@ -31,14 +34,15 @@ Each sharer uploads one stream per viewer, so 1080p30 to 4 viewers needs roughly
 ## Known limitations
 
 - No TURN relay: two peers that both lack IPv6 and sit behind a strict NAT (some mobile or corporate networks) cannot connect. The toolbar shows your network type (`IPv4: strict NAT`, `IPv6: no`) to help tell.
-- No audio yet; bitrate does not adapt to network conditions yet.
+- Bitrate does not adapt to network conditions yet.
+- Sharing computer sound needs Windows 10 version 2004 or newer.
 - Software H.264 encoding: 1080p60 is not offered until hardware encoding lands.
 
 ## Building
 
 ```sh
-# Fedora: sudo dnf install pipewire-devel clang-devel
-# Ubuntu: sudo apt install libpipewire-0.3-dev libclang-dev pkg-config
+# Fedora: sudo dnf install pipewire-devel clang-devel cmake
+# Ubuntu: sudo apt install libpipewire-0.3-dev libclang-dev pkg-config cmake
 cargo build --release
 ```
 

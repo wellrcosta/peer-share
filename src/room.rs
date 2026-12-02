@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui;
 
+use crate::audio::{self, AudioChunk, AudioHandle, Mixer};
 use crate::net::{self, NetCommand, NetHandle};
 use crate::receiver;
 use crate::sender::{self, Quality, SendStats, Share};
@@ -64,6 +65,14 @@ pub struct Room {
     pub shared: Arc<Shared>,
     net: NetHandle,
     share: Option<Share>,
+    pub mixer: Arc<Mixer>,
+    /// Feeds the audio encoder; capture streams get clones.
+    audio_in: mpsc::Sender<AudioChunk>,
+    _playback: Option<AudioHandle>,
+    mic: Option<AudioHandle>,
+    system_audio: Option<AudioHandle>,
+    /// Whether to send computer sound along with the screen.
+    share_audio: bool,
 }
 
 impl Room {
@@ -80,8 +89,25 @@ impl Room {
         });
         let (video_tx, video_rx) = mpsc::channel();
         receiver::start(video_rx, shared.clone());
-        let net = net::start(name.clone(), nick, shared.clone(), video_tx);
-        Room { name, shared, net, share: None }
+        let mixer = Arc::new(Mixer::default());
+        let audio_tx = audio::start_decoder(mixer.clone());
+        let net = net::start(name.clone(), nick, shared.clone(), video_tx, audio_tx);
+        let audio_in = audio::start_encoder(net.clone());
+        let playback = audio::start_playback(mixer.clone())
+            .inspect_err(|error| shared.update(|view| view.status = format!("No audio output: {error:#}")))
+            .ok();
+        Room {
+            name,
+            shared,
+            net,
+            share: None,
+            mixer,
+            audio_in,
+            _playback: playback,
+            mic: None,
+            system_audio: None,
+            share_audio: true,
+        }
     }
 
     pub fn set_quality(&self, quality: Quality) {
@@ -98,6 +124,46 @@ impl Room {
         self.share = Some(sender::Share::start(self.shared.clone(), self.net.clone()));
     }
 
+    pub fn mic_on(&self) -> bool {
+        self.mic.is_some()
+    }
+
+    pub fn set_mic(&mut self, on: bool) {
+        self.mic = None;
+        if on {
+            self.mic = audio::start_mic(self.audio_in.clone())
+                .inspect_err(|error| self.shared.update(|view| view.status = format!("Microphone: {error:#}")))
+                .ok();
+        }
+    }
+
+    pub fn share_audio(&self) -> bool {
+        self.share_audio
+    }
+
+    pub fn set_share_audio(&mut self, on: bool) {
+        self.share_audio = on;
+    }
+
+    /// Runs the computer sound capture exactly while sharing with audio on. Called every UI frame,
+    /// because sharing can also end on its own (picker cancelled, window closed).
+    pub fn sync_system_audio(&mut self) {
+        let wanted = self.share_audio && self.shared.view.lock().unwrap().sharing;
+        if wanted == self.system_audio.is_some() {
+            return;
+        }
+        self.system_audio = None;
+        if wanted {
+            match audio::start_system_audio(self.audio_in.clone()) {
+                Ok(handle) => self.system_audio = Some(handle),
+                Err(error) => {
+                    self.share_audio = false; // don't retry every frame
+                    self.shared.update(|view| view.status = format!("Computer sound: {error:#}"));
+                }
+            }
+        }
+    }
+
     /// Dropping the share stops capture; the encoder thread then reports sharing = false.
     pub fn stop_share(&mut self) {
         self.share = None;
@@ -107,6 +173,8 @@ impl Room {
 impl Drop for Room {
     fn drop(&mut self) {
         self.share = None;
+        self.mic = None;
+        self.system_audio = None;
         self.net.send(NetCommand::Leave);
     }
 }
@@ -166,6 +234,14 @@ mod tests {
             }
         };
         assert_eq!((received.width, received.height), (width, height));
+
+        // Voice: a second of tone through the real encoder thread reaches bob's mixer.
+        let alice_id = bob.shared.view.lock().unwrap().peers.iter().find(|(_, p)| p.nick == "alice").map(|(id, _)| id.clone()).unwrap();
+        let tone: Vec<f32> = (0..48_000).map(|i| 0.2 * (i as f32 * 0.0576).sin()).collect();
+        alice.audio_in.send(AudioChunk { track: audio::Track::Voice, samples: tone }).unwrap();
+        wait_for("bob to receive alice's voice", Duration::from_secs(10), || {
+            bob.mixer.has_track(&alice_id, audio::Track::Voice)
+        });
 
         // Video goes peer to peer and can beat the relayed "sharing" announcement.
         wait_for("bob to see alice sharing", Duration::from_secs(10), || {

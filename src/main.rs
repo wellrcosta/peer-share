@@ -1,6 +1,7 @@
 // Release builds on Windows open no console window next to the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod capture;
 #[cfg(windows)]
 mod firewall;
@@ -25,6 +26,7 @@ const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(245, 165, 36);
 const TILE_GAP: f32 = 6.0;
 const SHARING_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 60, 60);
 const PREVIEW_WIDTH: f32 = 320.0;
+const PEOPLE_PANEL_WIDTH: f32 = 220.0;
 /// How long a peer may stay "connecting" before we suggest checking the firewall.
 const SLOW_CONNECT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -83,6 +85,9 @@ impl eframe::App for App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        egui::Panel::right("people")
+            .default_size(PEOPLE_PANEL_WIDTH)
+            .show(ui, |ui| self.people_panel(ui));
         if let Some(stuck) = self.stuck_peers() {
             egui::Panel::bottom("connection_hint").show(ui, |ui| connection_hint(ui, &stuck));
         }
@@ -126,34 +131,33 @@ impl App {
             ui.strong(&room.name);
             ui.separator();
 
-            let (sharing, people, status, stats, network) = {
+            let (sharing, status, stats, network) = {
                 let view = room.shared.view.lock().unwrap();
-                let people: Vec<String> = view
-                    .peers
-                    .values()
-                    .map(|peer| match (peer.nick.is_empty(), peer.connected) {
-                        (true, _) => "…".to_owned(),
-                        (false, true) => peer.nick.clone(),
-                        (false, false) => format!("{} (connecting)", peer.nick),
-                    })
-                    .collect();
-                (view.sharing, people, view.status.clone(), view.send_stats.clone(), view.network.clone())
+                (view.sharing, view.status.clone(), view.send_stats.clone(), view.network.clone())
             };
-            let mut names = vec![format!("{} (you)", self.nick.trim())];
-            names.extend(people);
-            ui.label(names.join(" · "));
+
+            let mut mic = room.mic_on();
+            let mic_label = if mic { "Mic on" } else { "Mic off" };
+            if ui.toggle_value(&mut mic, mic_label).changed() {
+                room.set_mic(mic);
+            }
+            if ui.button(if sharing { "Stop sharing" } else { "Share screen" }).clicked() {
+                if sharing { room.stop_share() } else { room.start_share() }
+            }
+            let mut share_audio = room.share_audio();
+            if ui.checkbox(&mut share_audio, "Share audio").changed() {
+                room.set_share_audio(share_audio);
+            }
+            room.sync_system_audio();
+            if sharing {
+                ui.colored_label(SHARING_COLOR, "● You are sharing your screen");
+                ui.checkbox(&mut self.preview, "Preview");
+            }
+            room.set_preview(sharing && self.preview);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 leave = ui.button("Leave").clicked();
                 update_notice(ui, &updates);
-                if ui.button(if sharing { "Stop sharing" } else { "Share screen" }).clicked() {
-                    if sharing { room.stop_share() } else { room.start_share() }
-                }
-                if sharing {
-                    ui.checkbox(&mut self.preview, "Preview");
-                    ui.colored_label(SHARING_COLOR, "● You are sharing your screen");
-                }
-                room.set_preview(sharing && self.preview);
                 let before = self.quality;
                 egui::ComboBox::from_id_salt("quality")
                     .selected_text(self.quality.label())
@@ -222,6 +226,34 @@ impl App {
                     let texture = ctx.load_texture(format!("peer-{id}"), image, egui::TextureOptions::LINEAR);
                     self.textures.insert(id, texture);
                 }
+            }
+        }
+    }
+
+    /// Everyone in the room, with what we hear from each.
+    fn people_panel(&self, ui: &mut egui::Ui) {
+        let Some(room) = &self.room else { return };
+        ui.heading("People");
+        ui.label(format!("{} (you)", self.nick.trim()));
+        let peers: Vec<(PeerId, String, bool, bool)> = {
+            let view = room.shared.view.lock().unwrap();
+            view.peers
+                .iter()
+                .map(|(id, peer)| (id.clone(), peer.nick.clone(), peer.connected, peer.sharing))
+                .collect()
+        };
+        for (id, nick, connected, sharing) in peers {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong(if nick.is_empty() { "…" } else { nick.as_str() });
+                if !connected {
+                    ui.weak("connecting…");
+                } else if sharing {
+                    ui.colored_label(SHARING_COLOR, "sharing");
+                }
+            });
+            if connected {
+                peer_audio_controls(ui, &room.mixer, &id);
             }
         }
     }
@@ -347,5 +379,22 @@ fn update_notice(ui: &mut egui::Ui, updates: &update::Updates) {
         UpdateState::Failed(error) => {
             ui.colored_label(WARNING_COLOR, format!("Update failed: {error}"));
         }
+    }
+}
+
+fn peer_audio_controls(ui: &mut egui::Ui, mixer: &audio::Mixer, peer: &PeerId) {
+    let mut settings = mixer.settings(peer);
+    let before = settings;
+    ui.horizontal(|ui| {
+        ui.toggle_value(&mut settings.voice_muted, "Mute voice");
+        ui.toggle_value(&mut settings.screen_muted, "Mute sound");
+    });
+    ui.add(
+        egui::Slider::new(&mut settings.volume, 0.0..=2.0)
+            .text("Volume")
+            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+    );
+    if settings != before {
+        mixer.set_settings(peer, settings);
     }
 }

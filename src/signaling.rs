@@ -26,7 +26,12 @@ pub type PeerId = String;
 pub enum Signal {
     Hello { nick: String, sharing: bool },
     Bye,
-    Offer { sdp: String },
+    Offer {
+        sdp: String,
+        /// Mids of the [voice, screen audio] tracks; absent from versions without audio.
+        #[serde(default)]
+        audio: Option<[String; 2]>,
+    },
     Answer { sdp: String },
 }
 
