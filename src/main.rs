@@ -10,6 +10,7 @@ mod room;
 mod sender;
 mod signaling;
 mod stun;
+mod update;
 
 use std::collections::HashMap;
 
@@ -18,9 +19,12 @@ use eframe::egui;
 use room::{DecodedFrame, Room};
 use sender::Quality;
 use signaling::PeerId;
+use update::UpdateState;
 
 const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(245, 165, 36);
 const TILE_GAP: f32 = 6.0;
+const SHARING_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 60, 60);
+const PREVIEW_WIDTH: f32 = 320.0;
 /// How long a peer may stay "connecting" before we suggest checking the firewall.
 const SLOW_CONNECT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -31,7 +35,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
-    eframe::run_native("PeerShare", options, Box::new(|_| Ok(Box::new(App::default()))))
+    eframe::run_native("PeerShare", options, Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))))
 }
 
 struct App {
@@ -42,10 +46,14 @@ struct App {
     textures: HashMap<PeerId, egui::TextureHandle>,
     /// Share shown alone, picked by clicking its tile.
     focused: Option<PeerId>,
+    /// Show a small copy of our own share, to check what others see.
+    preview: bool,
+    preview_texture: Option<egui::TextureHandle>,
+    updates: update::Updates,
 }
 
-impl Default for App {
-    fn default() -> Self {
+impl App {
+    fn new(ctx: egui::Context) -> Self {
         Self {
             nick: String::new(),
             room_name: String::new(),
@@ -53,6 +61,9 @@ impl Default for App {
             room: None,
             textures: HashMap::new(),
             focused: None,
+            preview: false,
+            preview_texture: None,
+            updates: update::check_in_background(ctx),
         }
     }
 }
@@ -72,7 +83,10 @@ impl eframe::App for App {
         if let Some(stuck) = self.stuck_peers() {
             egui::Panel::bottom("connection_hint").show(ui, |ui| connection_hint(ui, &stuck));
         }
-        egui::CentralPanel::default().show(ui, |ui| self.stage(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.stage(ui);
+            self.preview_overlay(ui);
+        });
     }
 }
 
@@ -96,11 +110,14 @@ impl App {
                 );
                 self.room = Some(room);
             }
+            ui.add_space(12.0);
+            update_notice(ui, &self.updates);
         });
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let Some(room) = &mut self.room else { return };
+        let updates = self.updates.clone();
         let mut leave = false;
         ui.horizontal(|ui| {
             ui.strong(&room.name);
@@ -125,9 +142,15 @@ impl App {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 leave = ui.button("Leave").clicked();
+                update_notice(ui, &updates);
                 if ui.button(if sharing { "Stop sharing" } else { "Share screen" }).clicked() {
                     if sharing { room.stop_share() } else { room.start_share() }
                 }
+                if sharing {
+                    ui.checkbox(&mut self.preview, "Preview");
+                    ui.colored_label(SHARING_COLOR, "● You are sharing your screen");
+                }
+                room.set_preview(sharing && self.preview);
                 let before = self.quality;
                 egui::ComboBox::from_id_salt("quality")
                     .selected_text(self.quality.label())
@@ -158,6 +181,7 @@ impl App {
         if leave {
             self.room = None;
             self.textures.clear();
+            self.preview_texture = None;
         }
     }
 
@@ -165,12 +189,25 @@ impl App {
     fn upload_frames(&mut self, ctx: &egui::Context) {
         let Some(room) = &self.room else { return };
         let mut fresh: Vec<(PeerId, DecodedFrame)> = Vec::new();
-        {
+        let preview_frame = {
             let mut view = room.shared.view.lock().unwrap();
+            if !view.sharing {
+                self.preview_texture = None;
+            }
             self.textures.retain(|id, _| view.peers.get(id).is_some_and(|peer| peer.sharing && peer.connected));
             for (id, peer) in &mut view.peers {
                 if let Some(frame) = peer.frame.take() {
                     fresh.push((id.clone(), frame));
+                }
+            }
+            view.self_preview.take()
+        };
+        if let Some(frame) = preview_frame.filter(|_| self.preview) {
+            let image = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            match &mut self.preview_texture {
+                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    self.preview_texture = Some(ctx.load_texture("self-preview", image, egui::TextureOptions::LINEAR));
                 }
             }
         }
@@ -184,6 +221,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Our own share in the bottom-right corner, over the tiles.
+    fn preview_overlay(&self, ui: &mut egui::Ui) {
+        let Some(texture) = self.preview_texture.as_ref().filter(|_| self.preview) else { return };
+        let size = texture.resolution_vec2() * (PREVIEW_WIDTH / texture.resolution_vec2().x);
+        let area = ui.max_rect();
+        let rect = egui::Rect::from_min_size(area.max - size - egui::vec2(TILE_GAP, TILE_GAP), size);
+        egui::Image::new(texture).paint_at(ui, rect);
+        ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(2.0, SHARING_COLOR), egui::StrokeKind::Outside);
+        ui.painter().text(
+            rect.min + egui::vec2(6.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            "You",
+            egui::FontId::proportional(13.0),
+            egui::Color32::WHITE,
+        );
     }
 
     /// Nicks of peers that have been trying to connect for a while, if any.
@@ -269,4 +323,26 @@ fn connection_hint(ui: &mut egui::Ui, stuck: &str) {
             eprintln!("[firewall] could not ask for permission: {error}");
         }
     });
+}
+
+fn update_notice(ui: &mut egui::Ui, updates: &update::Updates) {
+    let state = updates.lock().unwrap().clone();
+    match state {
+        UpdateState::UpToDate => {}
+        UpdateState::Available(release) if update::can_self_install(&release) => {
+            if ui.button(format!("Update to {}", release.version)).clicked() {
+                update::install(release, updates.clone(), ui.ctx().clone());
+            }
+        }
+        UpdateState::Available(release) => {
+            ui.hyperlink_to(format!("Version {} available", release.version), &release.page_url);
+        }
+        UpdateState::Installing => {
+            ui.spinner();
+            ui.label("Downloading update…");
+        }
+        UpdateState::Failed(error) => {
+            ui.colored_label(WARNING_COLOR, format!("Update failed: {error}"));
+        }
+    }
 }

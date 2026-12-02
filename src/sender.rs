@@ -15,9 +15,12 @@ use openh264::formats::{BgraSliceU8, YUVBuffer};
 
 use crate::capture::{self, CaptureHandle, Frame};
 use crate::net::{NetCommand, NetHandle};
-use crate::room::Shared;
+use crate::room::{DecodedFrame, Shared};
 
 const STATS_WINDOW: Duration = Duration::from_secs(1);
+/// The local preview only confirms what is being sent, so it stays small and slow.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
+const PREVIEW_MAX_WIDTH: u32 = 480;
 /// Safety net so a viewer that missed every keyframe request still recovers.
 const KEYFRAME_INTERVAL_SECS: u32 = 10;
 
@@ -98,6 +101,7 @@ impl Share {
                 shared.update(|view| {
                     view.sharing = false;
                     view.send_stats = SendStats::default();
+                    view.self_preview = None;
                     if let Err(error) = result {
                         view.status = format!("Encoder error: {error:#}");
                     }
@@ -187,6 +191,7 @@ fn run_encoder(frames: Receiver<Frame>, recycle: Sender<Vec<u8>>, shared: &Share
     let mut scaled = Vec::new();
     let mut last_encoded: Option<Instant> = None;
     let mut stats = StatsWindow::default();
+    let mut last_preview: Option<Instant> = None;
 
     for frame in frames {
         let quality = *shared.quality.lock().unwrap();
@@ -200,6 +205,11 @@ fn run_encoder(frames: Receiver<Frame>, recycle: Sender<Vec<u8>>, shared: &Share
         let prepare_start = Instant::now();
         let (width, height) = target_size(frame.width, frame.height, quality);
         let pixels = scale_frame(&mut resizer, &frame, width, height, &mut scaled)?;
+        if shared.preview_wanted.load(Ordering::Relaxed) && last_preview.is_none_or(|at| at.elapsed() >= PREVIEW_INTERVAL) {
+            last_preview = Some(Instant::now());
+            let preview = thumbnail(&mut resizer, pixels, width, height)?;
+            shared.update(|view| view.self_preview = Some(preview));
+        }
 
         if !encoder.as_ref().is_some_and(|e| e.matches(width, height, quality)) {
             encoder = Some(EncoderState::new(width, height, quality)?);
@@ -242,6 +252,29 @@ fn target_size(width: u32, height: u32, quality: Quality) -> (u32, u32) {
 }
 
 /// Returns the pixels to encode: the frame itself when no scaling is needed, `scaled` otherwise.
+/// Shrinks BGRA pixels into an RGBA thumbnail for the local preview.
+fn thumbnail(resizer: &mut Resizer, pixels: &[u8], width: u32, height: u32) -> Result<DecodedFrame> {
+    let (thumb_width, thumb_height) = if width <= PREVIEW_MAX_WIDTH {
+        (width, height)
+    } else {
+        (PREVIEW_MAX_WIDTH, (height * PREVIEW_MAX_WIDTH / width).max(1))
+    };
+    let source = ImageRef::new(width, height, pixels, PixelType::U8x4)?;
+    let mut rgba = vec![0; thumb_width as usize * thumb_height as usize * 4];
+    let mut target = Image::from_slice_u8(thumb_width, thumb_height, &mut rgba, PixelType::U8x4)?;
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    resizer.resize(&source, &mut target, &options)?;
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2); // BGRA -> RGBA
+        pixel[3] = 255; // captured alpha is undefined (BGRx)
+    }
+    Ok(DecodedFrame {
+        width: thumb_width as usize,
+        height: thumb_height as usize,
+        rgba,
+    })
+}
+
 fn scale_frame<'a>(
     resizer: &mut Resizer,
     frame: &'a Frame,

@@ -4,6 +4,8 @@ Lightweight peer-to-peer screen sharing for small groups (up to ~5 people), with
 
 - Pick a nickname and a room name; everyone who types the same room name meets there.
 - Several people can share at the same time; every share shows up as a tile.
+- While sharing, the toolbar says so; tick **Preview** to see a small copy of what you send.
+- Checks for new releases on start; installed Windows copies update with one click.
 - Click a tile to watch that share alone (click again to go back); F11 toggles fullscreen.
 - Video goes directly between computers (WebRTC via [str0m](https://github.com/algesten/str0m), DTLS/SRTP encrypted).
 - Rooms are found through public Nostr relays. Signaling messages are encrypted with a key derived from the room name and use an ephemeral event kind, so relays neither read nor store them.
@@ -13,7 +15,7 @@ Lightweight peer-to-peer screen sharing for small groups (up to ~5 people), with
 
 Grab the binary for your system from the [latest release](../../releases/latest):
 
-- **Windows**: `peer-share-windows-x86_64.exe` — just run it.
+- **Windows**: `peer-share-setup-windows-x86_64.exe` installs it with a Start menu entry and a firewall rule. Or run the portable `peer-share-windows-x86_64.exe` directly.
 - **Linux**: `peer-share-linux-x86_64` — `chmod +x` and run. Needs PipeWire and a desktop with the XDG ScreenCast portal (GNOME, KDE, …).
 
 ## Quality presets

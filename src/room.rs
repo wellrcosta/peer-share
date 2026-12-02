@@ -2,7 +2,7 @@
 //! and holds the state the UI renders.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui;
@@ -36,6 +36,8 @@ pub struct RoomView {
     pub peers: BTreeMap<PeerId, PeerView>,
     pub sharing: bool,
     pub send_stats: SendStats,
+    /// Small copy of what we are sending, while the preview is on.
+    pub self_preview: Option<DecodedFrame>,
 }
 
 pub struct Shared {
@@ -44,6 +46,8 @@ pub struct Shared {
     pub quality: Mutex<Quality>,
     /// Set when a viewer needs a keyframe (new viewer, packet loss); the encoder clears it.
     pub keyframe_wanted: AtomicBool,
+    /// Set by the UI when the local preview is shown; the encoder then also makes thumbnails.
+    pub preview_wanted: AtomicBool,
 }
 
 impl Shared {
@@ -72,6 +76,7 @@ impl Room {
             }),
             quality: Mutex::new(quality),
             keyframe_wanted: AtomicBool::new(false),
+            preview_wanted: AtomicBool::new(false),
         });
         let (video_tx, video_rx) = mpsc::channel();
         receiver::start(video_rx, shared.clone());
@@ -81,6 +86,10 @@ impl Room {
 
     pub fn set_quality(&self, quality: Quality) {
         *self.shared.quality.lock().unwrap() = quality;
+    }
+
+    pub fn set_preview(&self, enabled: bool) {
+        self.shared.preview_wanted.store(enabled, Ordering::Relaxed);
     }
 
     pub fn start_share(&mut self) {

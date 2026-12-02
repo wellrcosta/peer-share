@@ -48,10 +48,18 @@ jobs:
           mkdir dist
           cp "${{ matrix.binary }}" "dist/${{ matrix.asset }}"
 
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install innosetup -y --no-progress
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "//DAppVersion=$version" installer/peer-share.iss
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          path: dist/*
 
   release:
     needs: build
