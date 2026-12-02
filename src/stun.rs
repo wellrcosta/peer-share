@@ -14,29 +14,57 @@ const HEADER_LEN: usize = 20;
 
 pub const SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
-/// Returns our public address, or None if no server answered in time.
-pub async fn discover(socket: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
-    let transaction_id: [u8; 12] = std::array::from_fn(|i| (std::process::id() as u8).wrapping_add(i as u8 * 31));
-    let request = binding_request(transaction_id);
+/// Asks public STUN servers for our public address. The same request is reused as a keepalive,
+/// so the NAT mapping (and the address we advertise) stays valid while we wait for peers.
+pub struct Stun {
+    servers: Vec<SocketAddr>,
+    transaction_id: [u8; 12],
+}
 
-    for server in SERVERS {
-        let Ok(mut addrs) = tokio::net::lookup_host(server).await else { continue };
-        let Some(addr) = addrs.find(SocketAddr::is_ipv4) else { continue };
-        let _ = socket.send_to(&request, addr).await;
+impl Stun {
+    pub async fn resolve() -> Stun {
+        let mut servers = Vec::new();
+        for server in SERVERS {
+            let Ok(mut addrs) = tokio::net::lookup_host(server).await else { continue };
+            servers.extend(addrs.find(SocketAddr::is_ipv4));
+        }
+        let transaction_id = std::array::from_fn(|i| (std::process::id() as u8).wrapping_add(i as u8 * 31));
+        Stun { servers, transaction_id }
     }
 
-    let mut buf = [0u8; 512];
-    tokio::time::timeout(timeout, async {
-        loop {
-            let (len, _) = socket.recv_from(&mut buf).await.ok()?;
-            if let Some(addr) = parse_binding_response(&buf[..len], transaction_id) {
-                return Some(addr);
-            }
+    pub fn send(&self, socket: &UdpSocket) {
+        let request = binding_request(self.transaction_id);
+        for server in &self.servers {
+            let _ = socket.try_send_to(&request, *server);
         }
-    })
-    .await
-    .ok()
-    .flatten()
+    }
+
+    /// Our public address, if `data` is an answer from one of our servers.
+    pub fn parse(&self, data: &[u8], source: SocketAddr) -> Option<SocketAddr> {
+        if !self.servers.contains(&source) {
+            return None;
+        }
+        parse_binding_response(data, self.transaction_id)
+    }
+
+    /// Our public address as each server sees it (empty when none answered).
+    /// Different answers mean a symmetric NAT, which hole punching cannot get through.
+    pub async fn discover(&self, socket: &UdpSocket, timeout: Duration) -> Vec<SocketAddr> {
+        self.send(socket);
+        let mut answers: Vec<(SocketAddr, SocketAddr)> = Vec::new();
+        let mut buf = [0u8; 512];
+        let _ = tokio::time::timeout(timeout, async {
+            while answers.len() < self.servers.len() {
+                let Ok((len, source)) = socket.recv_from(&mut buf).await else { return };
+                let Some(public) = self.parse(&buf[..len], source) else { continue };
+                if !answers.iter().any(|(server, _)| *server == source) {
+                    answers.push((source, public));
+                }
+            }
+        })
+        .await;
+        answers.into_iter().map(|(_, public)| public).collect()
+    }
 }
 
 fn binding_request(transaction_id: [u8; 12]) -> [u8; HEADER_LEN] {

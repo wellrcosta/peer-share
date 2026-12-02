@@ -22,13 +22,15 @@ use tokio::sync::mpsc;
 use crate::receiver::ReceiverMsg;
 use crate::room::{PeerView, Shared};
 use crate::signaling::{Envelope, PeerId, Signal, Signaling};
-use crate::stun;
+use crate::stun::Stun;
 
 const PRESENCE_INTERVAL: Duration = Duration::from_secs(3);
 const PRESENCE_TIMEOUT: Duration = Duration::from_secs(10);
 const OFFER_RETRY_AFTER: Duration = Duration::from_secs(8);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const STUN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Home routers and carrier NATs forget idle UDP mappings after ~30 s.
+const STUN_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_DATAGRAM: usize = 2000;
 
 pub enum NetCommand {
@@ -74,17 +76,22 @@ async fn run(
     mut commands: mpsc::UnboundedReceiver<NetCommand>,
 ) -> Result<()> {
     let my_id = random_peer_id();
-    let (socket, local_addr, candidates) = open_socket().await?;
+    let sockets = open_sockets().await?;
     let (signaling, mut signals) = Signaling::join(&room, my_id.clone()).await?;
-    shared.update(|view| view.status = "Waiting for others to join…".into());
+    shared.update(|view| {
+        view.status = "Waiting for others to join…".into();
+        view.network = sockets.summary.clone();
+    });
 
     let mut net = Net {
         my_id,
         nick,
         sharing: false,
-        socket: socket.clone(),
-        local_addr,
-        candidates,
+        socket: sockets.v4.clone(),
+        local_addr: sockets.v4_local,
+        socket6: sockets.v6.clone(),
+        public_addr: sockets.public_addr,
+        stun: sockets.stun,
         started: Instant::now(),
         peers: HashMap::new(),
         last_seen: HashMap::new(),
@@ -94,14 +101,23 @@ async fn run(
     };
     net.announce();
 
+    let (socket, socket6) = (sockets.v4, sockets.v6);
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut buf6 = vec![0u8; MAX_DATAGRAM];
     let mut next_presence = Instant::now() + PRESENCE_INTERVAL;
+    let mut next_stun = Instant::now() + STUN_REFRESH_INTERVAL;
     loop {
-        let deadline = net.drive().min(next_presence);
+        let deadline = net.drive().min(next_presence).min(next_stun);
         tokio::select! {
             received = socket.recv_from(&mut buf) => {
                 let (len, source) = received.context("receiving from UDP socket")?;
                 net.handle_packet(&buf[..len], source);
+            }
+            received = recv_if_open(socket6.as_deref(), &mut buf6) => {
+                // IPv6 is a bonus path: a failing socket must not take the room down.
+                if let Ok((len, source)) = received {
+                    net.handle_packet(&buf6[..len], source);
+                }
             }
             Some(envelope) = signals.recv() => net.handle_signal(envelope),
             command = commands.recv() => match command {
@@ -115,6 +131,10 @@ async fn run(
             () = tokio::time::sleep_until(deadline.into()) => {
                 let now = Instant::now();
                 net.handle_timeout(now);
+                if now >= next_stun {
+                    net.stun.send(&net.socket);
+                    next_stun = now + STUN_REFRESH_INTERVAL;
+                }
                 if now >= next_presence {
                     net.announce();
                     net.expire_silent_peers(now);
@@ -130,27 +150,64 @@ async fn run(
     Ok(())
 }
 
-/// Binds the shared UDP socket and gathers our ICE candidates (LAN + public via STUN).
-async fn open_socket() -> Result<(Arc<UdpSocket>, SocketAddr, Vec<Candidate>)> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await.context("binding UDP socket")?;
-    let lan_ip = primary_lan_ip().context("no network connection")?;
-    let local_addr = SocketAddr::new(lan_ip, socket.local_addr()?.port());
+struct Sockets {
+    v4: Arc<UdpSocket>,
+    v4_local: SocketAddr,
+    /// Present when this computer has a routable IPv6 address: no NAT there, so it often
+    /// connects peers that IPv4 hole punching cannot.
+    v6: Option<Arc<UdpSocket>>,
+    public_addr: Option<SocketAddr>,
+    stun: Stun,
+    /// One line about how reachable we are, shown in the UI to help debug failed connections.
+    summary: String,
+}
 
-    let mut candidates = vec![Candidate::host(local_addr, "udp")?];
-    match stun::discover(&socket, STUN_TIMEOUT).await {
-        Some(public) if public != local_addr => {
-            candidates.push(Candidate::server_reflexive(public, local_addr, "udp")?);
-        }
-        Some(_) => {}
-        None => eprintln!("[net] STUN gave no answer; only LAN peers can connect"),
+/// Binds the shared UDP sockets and learns our public IPv4 address via STUN.
+async fn open_sockets() -> Result<Sockets> {
+    let socket = UdpSocket::bind("0.0.0.0:0").await.context("binding UDP socket")?;
+    let lan_ip = primary_ip("1.1.1.1:80").context("no network connection")?;
+    let v4_local = SocketAddr::new(lan_ip, socket.local_addr()?.port());
+
+    let stun = Stun::resolve().await;
+    let answers = stun.discover(&socket, STUN_TIMEOUT).await;
+    let public_addr = answers.first().copied();
+    let ipv4 = match public_addr {
+        None => "IPv4: no STUN reply (LAN only)",
+        Some(_) if answers.iter().any(|addr| Some(*addr) != public_addr) => "IPv4: strict NAT",
+        Some(public) if public == v4_local => "IPv4: public",
+        Some(_) => "IPv4: NAT ok",
+    };
+
+    let v6 = open_ipv6_socket().await.map(Arc::new);
+    let ipv6 = if v6.is_some() { "IPv6: yes" } else { "IPv6: no" };
+    Ok(Sockets {
+        v4: Arc::new(socket),
+        v4_local,
+        v6,
+        public_addr,
+        stun,
+        summary: format!("{ipv4} · {ipv6}"),
+    })
+}
+
+async fn open_ipv6_socket() -> Option<UdpSocket> {
+    let ip = primary_ip("[2606:4700:4700::1111]:80")?;
+    UdpSocket::bind(SocketAddr::new(ip, 0)).await.ok()
+}
+
+/// Waits forever when the socket does not exist, so it can sit in a `select!`.
+async fn recv_if_open(socket: Option<&UdpSocket>, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => socket.recv_from(buf).await,
+        None => std::future::pending().await,
     }
-    Ok((Arc::new(socket), local_addr, candidates))
 }
 
 /// Connecting a UDP socket sends nothing; it only makes the OS pick the outgoing interface.
-fn primary_lan_ip() -> Option<IpAddr> {
-    let probe = StdUdpSocket::bind("0.0.0.0:0").ok()?;
-    probe.connect("1.1.1.1:80").ok()?;
+fn primary_ip(internet_host: &str) -> Option<IpAddr> {
+    let any: SocketAddr = if internet_host.starts_with('[') { "[::]:0" } else { "0.0.0.0:0" }.parse().ok()?;
+    let probe = StdUdpSocket::bind(any).ok()?;
+    probe.connect(internet_host).ok()?;
     Some(probe.local_addr().ok()?.ip())
 }
 
@@ -188,7 +245,9 @@ struct Net<'a> {
     sharing: bool,
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
-    candidates: Vec<Candidate>,
+    socket6: Option<Arc<UdpSocket>>,
+    public_addr: Option<SocketAddr>,
+    stun: Stun,
     started: Instant,
     peers: HashMap<PeerId, Peer>,
     last_seen: HashMap<PeerId, Instant>,
@@ -283,10 +342,21 @@ impl Net<'_> {
 
     fn new_rtc(&self) -> Rtc {
         let mut rtc = RtcConfig::new().clear_codecs().enable_h264(true).build(Instant::now());
-        for candidate in &self.candidates {
-            rtc.add_local_candidate(candidate.clone());
+        for candidate in self.local_candidates() {
+            rtc.add_local_candidate(candidate);
         }
         rtc
+    }
+
+    fn local_candidates(&self) -> Vec<Candidate> {
+        let mut candidates: Vec<Candidate> = Candidate::host(self.local_addr, "udp").ok().into_iter().collect();
+        if let Some(local6) = self.socket6.as_ref().and_then(|socket| socket.local_addr().ok()) {
+            candidates.extend(Candidate::host(local6, "udp").ok());
+        }
+        if let Some(public) = self.public_addr.filter(|public| *public != self.local_addr) {
+            candidates.extend(Candidate::server_reflexive(public, self.local_addr, "udp").ok());
+        }
+        candidates
     }
 
     fn expire_silent_peers(&mut self, now: Instant) {
@@ -337,7 +407,11 @@ impl Net<'_> {
                     }
                     Ok(Output::Transmit(transmit)) => {
                         // UDP sends practically never block; a full buffer just drops like the network would.
-                        let _ = self.socket.try_send_to(&transmit.contents, transmit.destination);
+                        let socket = match &self.socket6 {
+                            Some(socket6) if transmit.destination.is_ipv6() => socket6,
+                            _ => &self.socket,
+                        };
+                        let _ = socket.try_send_to(&transmit.contents, transmit.destination);
                     }
                     Ok(Output::Event(event)) => events.push((id.clone(), event)),
                     Err(error) => {
@@ -387,6 +461,7 @@ impl Net<'_> {
             self.shared.update(|view| {
                 if let Some(peer_view) = view.peers.get_mut(&id) {
                     peer_view.connected = false;
+                    peer_view.connecting_since = Instant::now();
                     peer_view.frame = None;
                 }
             });
@@ -395,13 +470,22 @@ impl Net<'_> {
     }
 
     fn handle_packet(&mut self, data: &[u8], source: SocketAddr) {
+        if let Some(public) = self.stun.parse(data, source) {
+            // A changed mapping only affects connections started from now on.
+            self.public_addr = Some(public);
+            return;
+        }
+        let destination = match &self.socket6 {
+            Some(socket6) if source.is_ipv6() => socket6.local_addr().unwrap_or(self.local_addr),
+            _ => self.local_addr,
+        };
         let Ok(contents) = data.try_into() else { return };
         let input = Input::Receive(
             Instant::now(),
             Receive {
                 proto: Protocol::Udp,
                 source,
-                destination: self.local_addr,
+                destination,
                 contents,
             },
         );
@@ -455,6 +539,7 @@ fn new_peer_view() -> PeerView {
         nick: String::new(),
         sharing: false,
         connected: false,
+        connecting_since: Instant::now(),
         frame: None,
     }
 }

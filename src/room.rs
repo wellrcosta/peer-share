@@ -22,6 +22,8 @@ pub struct PeerView {
     pub nick: String,
     pub sharing: bool,
     pub connected: bool,
+    /// When the current connection attempt started (or the last connection dropped).
+    pub connecting_since: std::time::Instant,
     /// Newest decoded frame not yet uploaded to the GPU by the UI.
     pub frame: Option<DecodedFrame>,
 }
@@ -29,6 +31,8 @@ pub struct PeerView {
 #[derive(Default)]
 pub struct RoomView {
     pub status: String,
+    /// How reachable this computer is (NAT type, IPv6), for debugging connections.
+    pub network: String,
     pub peers: BTreeMap<PeerId, PeerView>,
     pub sharing: bool,
     pub send_stats: SendStats,

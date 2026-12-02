@@ -1,6 +1,6 @@
 [package]
 name = "peer-share"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
@@ -21,6 +21,7 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "scre
 pipewire = "0.10"
 
 [target.'cfg(windows)'.dependencies]
+base64 = "0.22"
 windows-capture = "2.0"
 
 # Codec and resize code is unusable unoptimized; keep our own crate debuggable.

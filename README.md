@@ -4,6 +4,7 @@ Lightweight peer-to-peer screen sharing for small groups (up to ~5 people), with
 
 - Pick a nickname and a room name; everyone who types the same room name meets there.
 - Several people can share at the same time; every share shows up as a tile.
+- Click a tile to watch that share alone (click again to go back); F11 toggles fullscreen.
 - Video goes directly between computers (WebRTC via [str0m](https://github.com/algesten/str0m), DTLS/SRTP encrypted).
 - Rooms are found through public Nostr relays. Signaling messages are encrypted with a key derived from the room name and use an ephemeral event kind, so relays neither read nor store them.
 - The screen is encoded once (H.264, screen-content mode) and the same packets go to every viewer.
@@ -27,7 +28,7 @@ Each sharer uploads one stream per viewer, so 1080p30 to 4 viewers needs roughly
 
 ## Known limitations
 
-- No TURN relay: peers behind strict NATs (some mobile or corporate networks) may fail to connect.
+- No TURN relay: two peers that both lack IPv6 and sit behind a strict NAT (some mobile or corporate networks) cannot connect. The toolbar shows your network type (`IPv4: strict NAT`, `IPv6: no`) to help tell.
 - No audio yet; bitrate does not adapt to network conditions yet.
 - Software H.264 encoding: 1080p60 is not offered until hardware encoding lands.
 

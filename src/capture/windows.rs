@@ -7,7 +7,7 @@ use std::thread;
 
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame as CapturedFrame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::graphics_capture_picker::GraphicsCapturePicker;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings,
@@ -63,7 +63,7 @@ fn run(flags: Flags) -> Result<(), String> {
     let settings = Settings::new(
         picked,
         CursorCaptureSettings::WithCursor,
-        DrawBorderSettings::Default,
+        border_setting(),
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
@@ -72,6 +72,15 @@ fn run(flags: Flags) -> Result<(), String> {
     );
     // Blocks this thread until the capture is stopped or the captured window closes.
     Handler::start(settings).map_err(|error| format!("Screen capture failed: {error}"))
+}
+
+/// Hides the yellow capture border where Windows allows it (Windows 11); older builds always draw it.
+fn border_setting() -> DrawBorderSettings {
+    if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        DrawBorderSettings::WithoutBorder
+    } else {
+        DrawBorderSettings::Default
+    }
 }
 
 struct Flags {

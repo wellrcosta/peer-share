@@ -3705,10 +3705,11 @@ checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
 
 [[package]]
 name = "peer-share"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ashpd",
+ "base64",
  "bitcoin_hashes 1.2.0",
  "eframe",
  "fast_image_resize",
