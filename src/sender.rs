@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, UsageType};
 use openh264::formats::{BgraSliceU8, YUVBuffer};
 
-use crate::capture::{self, CaptureHandle, Frame, Source};
+use crate::capture::{self, CaptureHandle, EncodedPacket, Frame, GpuEncode, Source};
 use crate::net::{NetCommand, NetHandle};
 use crate::room::{DecodedFrame, Shared};
 
@@ -22,7 +22,7 @@ const STATS_WINDOW: Duration = Duration::from_secs(1);
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
 const PREVIEW_MAX_WIDTH: u32 = 1280;
 /// Safety net so a viewer that missed every keyframe request still recovers.
-const KEYFRAME_INTERVAL_SECS: u32 = 10;
+pub(crate) const KEYFRAME_INTERVAL_SECS: u32 = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 // ponytail: software H.264 tops out around 1080p30 for scrolling text (~12 ms/frame),
@@ -44,21 +44,21 @@ impl Quality {
         }
     }
 
-    fn max_size(self) -> (u32, u32) {
+    pub(crate) fn max_size(self) -> (u32, u32) {
         match self {
             Quality::Text720 | Quality::Motion720 => (1280, 720),
             Quality::Text1080 => (1920, 1080),
         }
     }
 
-    fn fps(self) -> u32 {
+    pub(crate) fn fps(self) -> u32 {
         match self {
             Quality::Motion720 => 60,
             _ => 30,
         }
     }
 
-    fn bitrate_bps(self) -> u32 {
+    pub(crate) fn bitrate_bps(self) -> u32 {
         match self {
             Quality::Text720 => 1_500_000,
             Quality::Text1080 => 3_000_000,
@@ -75,6 +75,8 @@ pub struct SendStats {
     pub kbps: f32,
     pub prepare_ms: f32,
     pub encode_ms: f32,
+    /// Encoded by the GPU (Windows) rather than by OpenH264 on the CPU.
+    pub hardware: bool,
 }
 
 /// A running share. Dropping it stops capture, which ends the encoder thread.
@@ -90,9 +92,13 @@ impl Share {
         let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
 
         let error_shared = shared.clone();
+        let gpu = GpuEncode {
+            shared: shared.clone(),
+            on_packet: Arc::new(gpu_packet_sink(shared.clone(), net.clone())),
+        };
         let capture = capture::start(source, frame_tx, recycle_rx, move |error| {
             error_shared.update(|view| view.status = error);
-        });
+        }, gpu);
 
         thread::Builder::new()
             .name("encoder".into())
@@ -180,6 +186,7 @@ impl StatsWindow {
             kbps: self.bytes as f32 * 8.0 / 1000.0 / secs,
             prepare_ms: self.prepare.as_secs_f32() * 1000.0 / frames,
             encode_ms: self.encode.as_secs_f32() * 1000.0 / frames,
+            hardware: false,
         };
         *self = Self::default();
         Some(stats)
@@ -195,6 +202,15 @@ fn run_encoder(frames: Receiver<Frame>, recycle: Sender<Vec<u8>>, shared: &Share
     let mut last_preview: Option<Instant> = None;
 
     for frame in frames {
+        if frame.preview_only {
+            if last_preview.is_none_or(|at| at.elapsed() >= PREVIEW_INTERVAL) {
+                last_preview = Some(Instant::now());
+                let preview = thumbnail(&mut resizer, &frame.data, frame.width, frame.height)?;
+                shared.update(|view| view.self_preview = Some(preview));
+            }
+            let _ = recycle.send(frame.data);
+            continue;
+        }
         let quality = *shared.quality.lock().unwrap();
         let min_interval = Duration::from_secs(1) / quality.fps();
         if last_encoded.is_some_and(|at| at.elapsed() < min_interval) {
@@ -232,22 +248,44 @@ fn run_encoder(frames: Receiver<Frame>, recycle: Sender<Vec<u8>>, shared: &Share
             continue; // rate control skipped this frame
         }
 
-        stats.record(packet.len(), prepare_time, encode_time);
-        net.send(NetCommand::Video(packet.into()));
-
-        if let Some(window) = stats.take_if_due(width, height) {
-            shared.update(|view| {
-                view.send_stats = window;
-                view.status.clear();
-            });
-        }
+        publish(packet, (width, height), (prepare_time, encode_time), &mut stats, shared, net, false);
     }
     Ok(())
 }
 
+/// Sends one encoded packet to every viewer and refreshes the send stats once per window.
+fn publish(
+    packet: Vec<u8>,
+    (width, height): (u32, u32),
+    (prepare_time, encode_time): (Duration, Duration),
+    stats: &mut StatsWindow,
+    shared: &Shared,
+    net: &NetHandle,
+    hardware: bool,
+) {
+    stats.record(packet.len(), prepare_time, encode_time);
+    net.send(NetCommand::Video(packet.into()));
+    if let Some(window) = stats.take_if_due(width, height) {
+        shared.update(|view| {
+            view.send_stats = SendStats { hardware, ..window };
+            view.status.clear();
+        });
+    }
+}
+
+/// Where packets from the GPU encoder go (called on the encoder's own thread).
+fn gpu_packet_sink(shared: Arc<Shared>, net: NetHandle) -> impl Fn(EncodedPacket) + Send + Sync {
+    let stats = Mutex::new(StatsWindow::default());
+    move |packet| {
+        let size = (packet.width, packet.height);
+        let times = (Duration::ZERO, packet.encode_time);
+        publish(packet.data, size, times, &mut stats.lock().unwrap(), &shared, &net, true);
+    }
+}
+
 /// Fits the source inside the preset's box, keeping aspect ratio, never upscaling.
 /// H.264 with 4:2:0 chroma needs even dimensions.
-fn target_size(width: u32, height: u32, quality: Quality) -> (u32, u32) {
+pub(crate) fn target_size(width: u32, height: u32, quality: Quality) -> (u32, u32) {
     let (max_width, max_height) = quality.max_size();
     let scale = f64::min(1.0, f64::min(max_width as f64 / width as f64, max_height as f64 / height as f64));
     let even = |value: f64| ((value as u32) & !1).max(2);

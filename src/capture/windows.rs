@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame as CapturedFrame;
@@ -15,9 +16,13 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
-use super::{Frame, Source};
+use super::gpu_encoder::Encoder;
+use super::{Frame, GpuEncode, Source};
+use crate::sender::target_size;
 
 const BYTES_PER_PIXEL: usize = 4;
+/// How often a frame is copied to the CPU for the local preview while the GPU encodes.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -69,12 +74,14 @@ pub fn start(
     frames: SyncSender<Frame>,
     recycled: Receiver<Vec<u8>>,
     on_error: impl Fn(String) + Send + 'static,
+    gpu: GpuEncode,
 ) -> CaptureHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let flags = Flags {
         frames,
         recycled,
         stop: stop.clone(),
+        gpu,
     };
     thread::Builder::new()
         .name("capture".into())
@@ -123,11 +130,17 @@ struct Flags {
     frames: SyncSender<Frame>,
     recycled: Receiver<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    gpu: GpuEncode,
 }
 
 struct Handler {
     flags: Flags,
     spare: Option<Vec<u8>>,
+    /// Hardware encoder; None until the first frame, and for good once it fails (CPU takes over).
+    encoder: Option<Encoder>,
+    gpu_failed: bool,
+    last_encoded: Option<Instant>,
+    last_preview: Option<Instant>,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
@@ -138,6 +151,10 @@ impl GraphicsCaptureApiHandler for Handler {
         Ok(Self {
             flags: context.flags,
             spare: None,
+            encoder: None,
+            gpu_failed: false,
+            last_encoded: None,
+            last_preview: None,
         })
     }
 
@@ -150,7 +167,63 @@ impl GraphicsCaptureApiHandler for Handler {
             capture_control.stop();
             return Ok(());
         }
+        let consumer_alive = if !self.gpu_failed && self.try_gpu(frame) {
+            self.send_preview_if_due(frame)?
+        } else {
+            self.send_pixels(frame, false)?
+        };
+        if !consumer_alive {
+            capture_control.stop();
+        }
+        Ok(())
+    }
+}
 
+impl Handler {
+    /// False once the GPU path has failed; from then on the CPU encodes.
+    fn try_gpu(&mut self, frame: &mut CapturedFrame) -> bool {
+        let Err(error) = self.encode_on_gpu(frame) else { return true };
+        eprintln!("[capture] hardware encoder unavailable, encoding on the CPU: {error:#}");
+        self.encoder = None;
+        self.gpu_failed = true;
+        false
+    }
+
+    /// Hands the frame to the GPU encoder, at most at the preset's frame rate.
+    fn encode_on_gpu(&mut self, frame: &mut CapturedFrame) -> anyhow::Result<()> {
+        let quality = *self.flags.gpu.shared.quality.lock().unwrap();
+        let min_interval = Duration::from_secs(1) / quality.fps();
+        if self.last_encoded.is_some_and(|at| at.elapsed() < min_interval) {
+            return Ok(());
+        }
+        let source_size = (frame.width(), frame.height());
+        let size = target_size(source_size.0, source_size.1, quality);
+        if !self.encoder.as_ref().is_some_and(|encoder| encoder.matches(source_size, size, quality)) {
+            self.encoder = None; // shut the old one down first
+            let on_packet = self.flags.gpu.on_packet.clone();
+            self.encoder = Some(Encoder::new(frame.device(), frame.device_context(), source_size, size, quality, on_packet)?);
+        }
+        let encoder = self.encoder.as_mut().expect("created above");
+        let keyframe = self.flags.gpu.shared.keyframe_wanted.swap(false, Ordering::Relaxed);
+        if encoder.encode(frame.device_context(), frame.as_raw_texture(), keyframe)? {
+            self.last_encoded = Some(Instant::now());
+        } else if keyframe {
+            self.flags.gpu.shared.keyframe_wanted.store(true, Ordering::Relaxed); // dropped; ask again next frame
+        }
+        Ok(())
+    }
+
+    fn send_preview_if_due(&mut self, frame: &mut CapturedFrame) -> Result<bool, BoxError> {
+        if self.last_preview.is_some_and(|at| at.elapsed() < PREVIEW_INTERVAL) {
+            return Ok(true);
+        }
+        self.last_preview = Some(Instant::now());
+        self.send_pixels(frame, true)
+    }
+
+    /// Copies the frame to the CPU for the software encoder, or for the preview only.
+    /// Returns false once nobody consumes frames any more.
+    fn send_pixels(&mut self, frame: &mut CapturedFrame, preview_only: bool) -> Result<bool, BoxError> {
         let mut buffer = frame.buffer()?;
         let width = buffer.width() as usize;
         let height = buffer.height() as usize;
@@ -172,12 +245,15 @@ impl GraphicsCaptureApiHandler for Handler {
             width: width as u32,
             height: height as u32,
             data: packed,
+            preview_only,
         };
         match self.flags.frames.try_send(frame) {
-            Ok(()) => {}
-            Err(TrySendError::Full(frame)) => self.spare = Some(frame.data), // encoder busy: drop frame, keep buffer
-            Err(TrySendError::Disconnected(_)) => capture_control.stop(),
+            Ok(()) => Ok(true),
+            Err(TrySendError::Full(frame)) => {
+                self.spare = Some(frame.data); // encoder busy: drop frame, keep buffer
+                Ok(true)
+            }
+            Err(TrySendError::Disconnected(_)) => Ok(false),
         }
-        Ok(())
     }
 }

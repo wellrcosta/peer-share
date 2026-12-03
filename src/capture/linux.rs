@@ -39,6 +39,7 @@ pub fn start(
     frames: SyncSender<Frame>,
     recycled: Receiver<Vec<u8>>,
     on_error: impl Fn(String) + Send + 'static,
+    _gpu: super::GpuEncode,
 ) -> CaptureHandle {
     let (quit_tx, quit_rx) = pw::channel::channel();
     thread::Builder::new()
@@ -206,6 +207,7 @@ fn on_frame(stream: &pw::stream::Stream, state: &mut StreamState) {
     }
 
     let frame = Frame {
+        preview_only: false,
         width: state.width as u32,
         height: state.height as u32,
         data: packed,

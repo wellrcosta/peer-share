@@ -208,6 +208,11 @@ impl App {
         ui.label(theme::mono(health, 11.0).color(color));
         ui.label(theme::mono("|", 11.0).color(theme::TEXT_FAINT));
         ui.label(theme::mono(self.quality.label(), 11.0).color(theme::TEXT_SOFT));
+        if stats.fps > 0.0 {
+            let encoder = if stats.hardware { "GPU encoder" } else { "CPU encoder" };
+            ui.label(theme::mono("|", 11.0).color(theme::TEXT_FAINT));
+            ui.label(theme::mono(encoder, 11.0).color(theme::TEXT_SOFT));
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if stats.fps <= 0.0 {
                 return;
