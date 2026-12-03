@@ -30,7 +30,7 @@ fn main() -> eframe::Result {
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon is a valid PNG")),
         ..Default::default()
     };
-    eframe::run_native("PeerShare", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc.egui_ctx.clone())))))
+    eframe::run_native("PeerShare", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc.egui_ctx.clone(), cc.storage)))))
 }
 
 /// Release builds on Windows have no console, so panics also go to a file people can send us.

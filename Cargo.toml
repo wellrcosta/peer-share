@@ -1,12 +1,12 @@
 [package]
 name = "peer-share"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
 bitcoin_hashes = "1.2"
-eframe = "0.38"
+eframe = { version = "0.38", features = ["persistence"] }
 fast_image_resize = "6.2.0"
 nostr = { version = "0.45", features = ["nip44"] }
 nostr-sdk = "0.45"

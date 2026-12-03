@@ -52,6 +52,7 @@ pub mod icon {
     pub const SPEAKER_SLASH: &str = "\u{E45A}";
     pub const SQUARES_FOUR: &str = "\u{E464}";
     pub const USER: &str = "\u{E4C2}";
+    pub const X: &str = "\u{E4F6}";
     pub const WARNING: &str = "\u{E4E0}";
 }
 

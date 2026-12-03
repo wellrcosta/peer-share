@@ -8,6 +8,7 @@ Lightweight peer-to-peer screen sharing for small groups (up to ~5 people), with
 - Share your computer's sound along with the screen, or untick **Share audio** to share the picture only. On Windows, sharing a single window sends only that app's sound; sharing a whole screen (or anything on Linux) sends every app's sound. PeerShare's own playback is never captured, so nobody hears themselves echoed.
 - Mute anyone's shared sound from **People**, or set its volume (up to 200%) above their share. Watch at fit size or 1:1 pixels; the footer shows RTT, jitter and packet loss.
 - On Windows, pick a screen or a single window from PeerShare's own list. While sharing, your stream shows what you send; **Hide preview** saves GPU/CPU without stopping the share.
+- Remembers your nickname, last room and quality. Tick **Save this room** to keep a room (and its password, stored unencrypted in PeerShare's data folder) in a list you can join with one click.
 - Checks for new releases on start; installed Windows copies update with one click.
 - F11 (or the fullscreen button) shows only the stage; Esc leaves.
 - Video goes directly between computers (WebRTC via [str0m](https://github.com/algesten/str0m), DTLS/SRTP encrypted).

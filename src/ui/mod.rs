@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
 use crate::capture;
 use crate::room::Room;
@@ -18,6 +19,28 @@ use crate::signaling::PeerId;
 use crate::update::{self, UpdateState};
 
 const TOAST_DURATION: Duration = Duration::from_millis(2400);
+/// Key of the saved settings in eframe's storage file.
+const SETTINGS_KEY: &str = "settings";
+/// Most recent saved rooms kept.
+const MAX_SAVED_ROOMS: usize = 8;
+
+/// A room the user chose to keep, most recent first.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedRoom {
+    pub name: String,
+    /// Stored as typed (not encrypted); empty for an open room.
+    pub password: String,
+}
+
+/// What survives a restart, in eframe's storage file next to the window size.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    nick: String,
+    last_room: String,
+    quality: Option<Quality>,
+    rooms: Vec<SavedRoom>,
+}
 
 /// One video on the stage: our own share, or a peer's.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -31,6 +54,9 @@ pub struct App {
     room_name: String,
     password: String,
     show_password: bool,
+    /// Add the room (and its password) to the saved rooms on join.
+    save_room: bool,
+    saved_rooms: Vec<SavedRoom>,
     quality: Quality,
     room: Option<Room>,
     textures: HashMap<PeerId, egui::TextureHandle>,
@@ -52,14 +78,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: egui::Context) -> Self {
+    pub fn new(ctx: egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         theme::install(&ctx);
+        let settings: Settings = storage.and_then(|storage| eframe::get_value(storage, SETTINGS_KEY)).unwrap_or_default();
+        let last = settings.rooms.iter().find(|room| room.name == settings.last_room);
         Self {
-            nick: String::new(),
-            room_name: String::new(),
-            password: String::new(),
+            nick: settings.nick,
+            password: last.map(|room| room.password.clone()).unwrap_or_default(),
+            save_room: last.is_some(),
+            room_name: settings.last_room,
+            saved_rooms: settings.rooms,
             show_password: false,
-            quality: Quality::Text1080,
+            quality: settings.quality.unwrap_or(Quality::Text1080),
             room: None,
             textures: HashMap::new(),
             focused: None,
@@ -78,7 +108,18 @@ impl App {
         self.toast = Some((message.into(), Instant::now()));
     }
 
+    /// Puts the room on top of the saved list (or takes it off when unticked), password included.
+    fn remember_room(&mut self) {
+        let name = self.room_name.trim().to_owned();
+        self.saved_rooms.retain(|room| room.name != name);
+        if self.save_room {
+            self.saved_rooms.insert(0, SavedRoom { name, password: self.password.clone() });
+            self.saved_rooms.truncate(MAX_SAVED_ROOMS);
+        }
+    }
+
     fn join(&mut self, ctx: &egui::Context) {
+        self.remember_room();
         let room = Room::join(
             ctx.clone(),
             self.room_name.trim().to_owned(),
@@ -218,6 +259,16 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let settings = Settings {
+            nick: self.nick.trim().to_owned(),
+            last_room: self.room_name.trim().to_owned(),
+            quality: Some(self.quality),
+            rooms: self.saved_rooms.clone(),
+        };
+        eframe::set_value(storage, SETTINGS_KEY, &settings);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.room.is_none() {

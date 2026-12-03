@@ -24,7 +24,7 @@ const PREVIEW_MAX_WIDTH: u32 = 1280;
 /// Safety net so a viewer that missed every keyframe request still recovers.
 const KEYFRAME_INTERVAL_SECS: u32 = 10;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 // ponytail: software H.264 tops out around 1080p30 for scrolling text (~12 ms/frame),
 // so 60fps is 720p. Add a 1080p60 preset once hardware encoding exists.
 pub enum Quality {

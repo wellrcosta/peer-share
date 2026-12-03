@@ -16,10 +16,11 @@ impl App {
     pub(super) fn join_screen(&mut self, ui: &mut egui::Ui) {
         // Centered vertically using the card height measured on the previous frame.
         let height_id = egui::Id::unique("join_card_height");
-        let card_height: f32 = ui.data(|data| data.get_temp(height_id)).unwrap_or(470.0);
-        ui.vertical_centered(|ui| {
-            ui.add_space(((ui.available_height() - card_height) / 2.0).max(16.0));
-            let card = egui::Frame::new()
+        let content_height: f32 = ui.data(|data| data.get_temp(height_id)).unwrap_or(500.0);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| ui.vertical_centered(|ui| {
+            ui.add_space(((ui.available_height() - content_height) / 2.0).max(16.0));
+            let top = ui.cursor().top();
+            egui::Frame::new()
                 .fill(theme::SURFACE)
                 .stroke(Stroke::new(1.0, theme::BORDER))
                 .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
@@ -34,10 +35,55 @@ impl App {
                     ui.set_width(CARD_WIDTH - 48.0);
                     self.join_card(ui);
                 });
-            ui.data_mut(|data| data.insert_temp(height_id, card.response.rect.height()));
+            if !self.saved_rooms.is_empty() {
+                ui.add_space(12.0);
+                self.saved_rooms_card(ui);
+            }
             ui.add_space(12.0);
             update_notice(ui, &self.updates);
-        });
+            ui.data_mut(|data| data.insert_temp(height_id, ui.cursor().top() - top));
+        }));
+    }
+
+    /// Rooms kept from earlier joins: click to join again, ✕ to forget.
+    fn saved_rooms_card(&mut self, ui: &mut egui::Ui) {
+        let mut chosen = None;
+        let mut forgotten = None;
+        egui::Frame::new()
+            .fill(theme::SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
+            .inner_margin(Margin::symmetric(12, 12))
+            .show(ui, |ui| {
+                ui.set_width(CARD_WIDTH - 24.0);
+                ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(theme::strong("SAVED ROOMS", 10.5).color(theme::TEXT_FAINT));
+                    });
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (index, room) in self.saved_rooms.iter().enumerate() {
+                        match saved_room_row(ui, room) {
+                            Some(RowAction::Join) => chosen = Some(index),
+                            Some(RowAction::Forget) => forgotten = Some(index),
+                            None => {}
+                        }
+                    }
+                });
+            });
+        if let Some(index) = forgotten {
+            self.saved_rooms.remove(index);
+        } else if let Some(index) = chosen {
+            let room = self.saved_rooms[index].clone();
+            self.room_name = room.name;
+            self.password = room.password;
+            self.save_room = true;
+            if self.nick.trim().is_empty() {
+                self.show_toast("Enter a nickname first");
+            } else {
+                self.join(ui.ctx());
+            }
+        }
     }
 
     fn join_card(&mut self, ui: &mut egui::Ui) {
@@ -83,6 +129,10 @@ impl App {
         self.password_eye(ui, password.rect);
         ui.add_space(4.0);
         ui.label(RichText::new("Leave blank for an open room").size(11.0).color(theme::TEXT_FAINT));
+        ui.add_space(8.0);
+        let save_label = if self.password.is_empty() { "Save this room" } else { "Save this room and password" };
+        theme::checkbox(ui, &mut self.save_room, save_label)
+            .on_hover_text("Kept in PeerShare's data folder on this computer. The password is stored unencrypted.");
 
         ui.add_space(18.0);
         let ready = !self.nick.trim().is_empty() && !self.room_name.trim().is_empty();
@@ -206,4 +256,37 @@ fn card_footer(ui: &mut egui::Ui) {
 fn random_room() -> String {
     let number = RandomState::new().hash_one(std::time::Instant::now()) % 9000 + 1000;
     format!("room-{number}")
+}
+
+enum RowAction {
+    Join,
+    Forget,
+}
+
+/// "# room 🔒 … ✕": joins on click; the ✕ forgets it.
+fn saved_room_row(ui: &mut egui::Ui, room: &super::SavedRoom) -> Option<RowAction> {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Join this room");
+    if response.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS), theme::CONTROL_HOVER);
+    }
+    let painter = ui.painter();
+    let left = egui::pos2(rect.left() + 10.0, rect.center().y);
+    painter.text(left, egui::Align2::LEFT_CENTER, "#", egui::FontId::monospace(12.0), theme::TEXT_FAINT);
+    let name = painter.text(left + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, &room.name, egui::FontId::monospace(12.5), theme::TEXT);
+    if !room.password.is_empty() {
+        let lock = egui::pos2(name.right() + 8.0, rect.center().y);
+        painter.text(lock, egui::Align2::LEFT_CENTER, icon::LOCK_SIMPLE, egui::FontId::proportional(13.0), theme::WARN);
+    }
+    let forget_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(24.0, 24.0));
+    let forget = ui
+        .put(forget_rect, egui::Button::new(RichText::new(icon::X).size(13.0).color(theme::TEXT_FAINT)).frame(false))
+        .on_hover_text("Forget this room");
+    if forget.clicked() {
+        Some(RowAction::Forget)
+    } else if response.clicked() {
+        Some(RowAction::Join)
+    } else {
+        None
+    }
 }

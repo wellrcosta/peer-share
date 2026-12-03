@@ -239,7 +239,10 @@ mod loopback {
                 },
             },
         });
-        let blob = PROPVARIANT {
+        // ManuallyDrop: PROPVARIANT's Drop runs PropVariantClear, which would CoTaskMemFree the
+        // blob pointer (our Rust allocation) and corrupt the heap; Windows then kills the process
+        // on the spot, with no panic to log.
+        let blob = std::mem::ManuallyDrop::new(PROPVARIANT {
             Anonymous: PROPVARIANT_0 {
                 Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
                     vt: VT_BLOB,
@@ -254,14 +257,14 @@ mod loopback {
                     },
                 }),
             },
-        };
+        });
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let handler: IActivateAudioInterfaceCompletionHandler = ActivationDone { done: done_tx }.into();
         unsafe {
             let operation = ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                 &IAudioClient::IID,
-                Some(&blob),
+                Some(&*blob),
                 &handler,
             )?;
             if done_rx.recv_timeout(ACTIVATION_TIMEOUT).is_err() {
