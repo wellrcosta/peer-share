@@ -3896,7 +3896,7 @@ checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
 
 [[package]]
 name = "peer-share"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "ashpd",
