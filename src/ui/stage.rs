@@ -202,7 +202,13 @@ impl App {
 
     fn local_footer(&self, ui: &mut egui::Ui) {
         let stats = self.send_stats();
-        let (health, color) = if stats.fps > 0.0 { ("Encoder healthy", theme::OK) } else { ("Waiting for frames", theme::WARN) };
+        let (health, color) = if stats.fps <= 0.0 {
+            ("Waiting for frames", theme::WARN)
+        } else if stats.struggling(self.quality) {
+            ("PC can't keep up · try a lower quality", theme::DANGER)
+        } else {
+            ("Encoder healthy", theme::OK)
+        };
         ui.spacing_mut().item_spacing.x = 8.0;
         theme::dot(ui, color, 3.0);
         ui.label(theme::mono(health, 11.0).color(color));

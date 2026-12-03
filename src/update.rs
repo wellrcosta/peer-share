@@ -97,7 +97,10 @@ pub fn install(release: Release, updates: Updates, ctx: egui::Context) {
             let result = release.installer_url.as_deref().context("no installer").and_then(run_installer);
             match result {
                 // ponytail: quits without leaving the room; peers drop us after the presence timeout.
-                Ok(()) => std::process::exit(0),
+                Ok(()) => {
+                    crate::crash::clean_exit();
+                    std::process::exit(0)
+                }
                 Err(error) => *updates.lock().unwrap() = UpdateState::Failed(format!("{error:#}")),
             }
             ctx.request_repaint();

@@ -75,10 +75,12 @@ pub struct App {
     /// Last room status shown as a toast, so each new one shows once.
     last_status: String,
     updates: update::Updates,
+    /// Shown once at startup when the previous run died.
+    crash_notice: Option<String>,
 }
 
 impl App {
-    pub fn new(ctx: egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
+    pub fn new(ctx: egui::Context, storage: Option<&dyn eframe::Storage>, crash_notice: Option<String>) -> Self {
         theme::install(&ctx);
         let settings: Settings = storage.and_then(|storage| eframe::get_value(storage, SETTINGS_KEY)).unwrap_or_default();
         let last = settings.rooms.iter().find(|room| room.name == settings.last_room);
@@ -101,6 +103,22 @@ impl App {
             toast: None,
             last_status: String::new(),
             updates: update::check_in_background(ctx),
+            crash_notice,
+        }
+    }
+
+    fn crash_notice_modal(&mut self, ctx: &egui::Context) {
+        let Some(message) = &self.crash_notice else { return };
+        let response = egui::Modal::new(egui::Id::unique("crash_notice")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(theme::strong("Something went wrong", 14.0).color(theme::TEXT));
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(egui::RichText::new(message).size(12.0).color(theme::TEXT_MUTED)).selectable(true));
+            ui.add_space(10.0);
+            theme::button(ui, egui::RichText::new("OK").size(12.0), &theme::SECONDARY, theme::CONTROL_HEIGHT).clicked()
+        });
+        if response.inner || response.should_close() {
+            self.crash_notice = None;
         }
     }
 
@@ -271,6 +289,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.crash_notice_modal(&ctx);
         if self.room.is_none() {
             egui::CentralPanel::default().show(ui, |ui| self.join_screen(ui));
             self.toast_overlay(&ctx);

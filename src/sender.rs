@@ -25,45 +25,61 @@ const PREVIEW_MAX_WIDTH: u32 = 1280;
 pub(crate) const KEYFRAME_INTERVAL_SECS: u32 = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-// ponytail: software H.264 tops out around 1080p30 for scrolling text (~12 ms/frame),
-// so 60fps is 720p. Add a 1080p60 preset once hardware encoding exists.
+// Software H.264 tops out around 1080p30 for scrolling text (~12 ms/frame);
+// 1080p60 is meant for the Windows hardware encoder. 360p/480p are for bad connections.
 pub enum Quality {
+    Saver360,
+    SaverMotion360,
+    Saver480,
+    SaverMotion480,
     Text720,
     Text1080,
     Motion720,
+    Motion1080,
 }
 
+/// Label, max size, fps and bitrate of one preset.
+struct Spec(&'static str, (u32, u32), u32, u32);
+
 impl Quality {
-    pub const ALL: [Quality; 3] = [Quality::Text720, Quality::Text1080, Quality::Motion720];
+    pub const ALL: [Quality; 8] = [
+        Quality::Saver360,
+        Quality::SaverMotion360,
+        Quality::Saver480,
+        Quality::SaverMotion480,
+        Quality::Text720,
+        Quality::Text1080,
+        Quality::Motion720,
+        Quality::Motion1080,
+    ];
+
+    fn spec(self) -> Spec {
+        match self {
+            Quality::Saver360 => Spec("360p 30fps · data saver", (640, 360), 30, 400_000),
+            Quality::SaverMotion360 => Spec("360p 60fps · data saver", (640, 360), 60, 600_000),
+            Quality::Saver480 => Spec("480p 30fps · data saver", (854, 480), 30, 700_000),
+            Quality::SaverMotion480 => Spec("480p 60fps · data saver", (854, 480), 60, 1_000_000),
+            Quality::Text720 => Spec("720p 30fps · text", (1280, 720), 30, 1_500_000),
+            Quality::Text1080 => Spec("1080p 30fps · text", (1920, 1080), 30, 3_000_000),
+            Quality::Motion720 => Spec("720p 60fps · motion", (1280, 720), 60, 4_000_000),
+            Quality::Motion1080 => Spec("1080p 60fps · motion", (1920, 1080), 60, 8_000_000),
+        }
+    }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Quality::Text720 => "720p 30fps · text",
-            Quality::Text1080 => "1080p 30fps · text",
-            Quality::Motion720 => "720p 60fps · motion",
-        }
+        self.spec().0
     }
 
     pub(crate) fn max_size(self) -> (u32, u32) {
-        match self {
-            Quality::Text720 | Quality::Motion720 => (1280, 720),
-            Quality::Text1080 => (1920, 1080),
-        }
+        self.spec().1
     }
 
     pub(crate) fn fps(self) -> u32 {
-        match self {
-            Quality::Motion720 => 60,
-            _ => 30,
-        }
+        self.spec().2
     }
 
     pub(crate) fn bitrate_bps(self) -> u32 {
-        match self {
-            Quality::Text720 => 1_500_000,
-            Quality::Text1080 => 3_000_000,
-            Quality::Motion720 => 4_000_000,
-        }
+        self.spec().3
     }
 }
 
@@ -77,6 +93,14 @@ pub struct SendStats {
     pub encode_ms: f32,
     /// Encoded by the GPU (Windows) rather than by OpenH264 on the CPU.
     pub hardware: bool,
+}
+
+impl SendStats {
+    /// Low fps because each frame takes longer than its time slot, not because the screen is still.
+    pub(crate) fn struggling(&self, quality: Quality) -> bool {
+        let target_fps = quality.fps() as f32;
+        self.fps > 0.0 && self.fps < target_fps / 2.0 && self.prepare_ms + self.encode_ms > 1000.0 / target_fps
+    }
 }
 
 /// A running share. Dropping it stops capture, which ends the encoder thread.
@@ -345,5 +369,14 @@ mod tests {
         assert_eq!(target_size(1366, 768, Quality::Text1080), (1366, 768)); // no upscale
         assert_eq!(target_size(1365, 767, Quality::Text1080), (1364, 766)); // even
         assert_eq!(target_size(3840, 2160, Quality::Text720), (1280, 720));
+    }
+
+    #[test]
+    fn struggling_needs_low_fps_and_slow_frames() {
+        let stats = |fps, encode_ms| SendStats { fps, encode_ms, ..Default::default() };
+        assert!(stats(4.0, 130.0).struggling(Quality::Text1080));
+        assert!(!stats(4.0, 5.0).struggling(Quality::Text1080)); // still screen
+        assert!(!stats(29.0, 30.0).struggling(Quality::Text1080));
+        assert!(!stats(0.0, 0.0).struggling(Quality::Text1080));
     }
 }

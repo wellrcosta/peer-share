@@ -3,6 +3,7 @@
 
 mod audio;
 mod capture;
+mod crash;
 #[cfg(windows)]
 mod firewall;
 mod net;
@@ -14,12 +15,10 @@ mod stun;
 mod ui;
 mod update;
 
-use std::io::Write;
-
 use eframe::egui;
 
 fn main() -> eframe::Result {
-    log_panics_to_file();
+    let crash_notice = crash::install();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PeerShare")
@@ -30,19 +29,16 @@ fn main() -> eframe::Result {
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon is a valid PNG")),
         ..Default::default()
     };
-    eframe::run_native("PeerShare", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc.egui_ctx.clone(), cc.storage)))))
+    let result = eframe::run_native(
+        "PeerShare",
+        options,
+        Box::new(|cc| Ok(Box::new(ui::App::new(cc.egui_ctx.clone(), cc.storage, crash_notice)))),
+    );
+    // Windows release builds have no console, so a window/GPU error would otherwise vanish.
+    if let Err(error) = &result {
+        crash::log(&format!("[window] {error}"));
+    } else {
+        crash::clean_exit();
+    }
+    result
 }
-
-/// Release builds on Windows have no console, so panics also go to a file people can send us.
-fn log_panics_to_file() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let path = std::env::temp_dir().join("peer-share-crash.log");
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
-            let _ = writeln!(file, "[{thread}] {info}");
-        }
-        default_hook(info);
-    }));
-}
-
