@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 
-use crate::room::{DecodedFrame, Shared};
+use crate::room::{DecodedFrame, ReceiveStats, Shared};
 use crate::signaling::PeerId;
 
 pub enum ReceiverMsg {
@@ -24,18 +25,64 @@ pub fn start(messages: Receiver<ReceiverMsg>, shared: Arc<Shared>) {
         .expect("failed to spawn decoder thread");
 }
 
+const STATS_WINDOW: Duration = Duration::from_secs(1);
+
+/// Frames and bytes from one peer since `since`.
+struct Counter {
+    since: Instant,
+    frames: u32,
+    bytes: usize,
+}
+
+impl Counter {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Counts one packet; returns the rates once a full window has passed.
+    fn record(&mut self, bytes: usize, decoded: bool) -> Option<ReceiveStats> {
+        self.bytes += bytes;
+        self.frames += u32::from(decoded);
+        let elapsed = self.since.elapsed();
+        if elapsed < STATS_WINDOW {
+            return None;
+        }
+        let seconds = elapsed.as_secs_f32();
+        let stats = ReceiveStats {
+            fps: self.frames as f32 / seconds,
+            kbps: self.bytes as f32 * 8.0 / 1000.0 / seconds,
+        };
+        *self = Counter::new();
+        Some(stats)
+    }
+}
+
 fn run(messages: Receiver<ReceiverMsg>, shared: &Shared) {
     let mut decoders: HashMap<PeerId, Decoder> = HashMap::new();
+    let mut counters: HashMap<PeerId, Counter> = HashMap::new();
     for message in messages {
         match message {
             ReceiverMsg::Gone(peer) => {
                 decoders.remove(&peer);
+                counters.remove(&peer);
             }
             ReceiverMsg::Video(peer, packet) => {
-                let Some(frame) = decode(&mut decoders, &peer, &packet) else { continue };
+                let frame = decode(&mut decoders, &peer, &packet);
+                let stats = counters.entry(peer.clone()).or_insert_with(Counter::new).record(packet.len(), frame.is_some());
+                if frame.is_none() && stats.is_none() {
+                    continue;
+                }
                 shared.update(|view| {
-                    if let Some(peer_view) = view.peers.get_mut(&peer) {
+                    let Some(peer_view) = view.peers.get_mut(&peer) else { return };
+                    if let Some(frame) = frame {
                         peer_view.frame = Some(frame);
+                    }
+                    if let Some(stats) = stats {
+                        peer_view.receive = stats;
                     }
                 });
             }

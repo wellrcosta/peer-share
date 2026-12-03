@@ -1,4 +1,4 @@
-//! Audio on Linux through PipeWire: playback, microphone, and the sound of every other app.
+//! Audio on Linux through PipeWire: playback and the sound of every other app.
 //! PipeWire converts rate and channels for us, so every stream here is 48 kHz float.
 
 use std::cell::RefCell;
@@ -13,7 +13,7 @@ use pipewire as pw;
 use pw::spa;
 use pw::types::ObjectType;
 
-use super::{AudioChunk, Mixer, SAMPLE_RATE, Track};
+use super::{CHANNELS, Mixer, SAMPLE_RATE};
 
 const BYTES_PER_SAMPLE: usize = 4;
 /// ~20 ms per PipeWire cycle for our streams: low latency without waking up too often.
@@ -77,32 +77,19 @@ fn fill_playback(stream: &pw::stream::Stream, mixer: &Mixer, scratch: &mut Vec<f
     *chunk.size_mut() = (frames * stride) as u32;
 }
 
-/// Streams the default microphone as voice.
-pub fn start_mic(out: Sender<AudioChunk>) -> Result<AudioHandle> {
-    spawn("audio-mic", move |session| {
-        let stream = capture_stream(session, "peer-share-mic", "Communication")?;
-        let _listener = stream
-            .add_local_listener_with_user_data(out)
-            .process(|stream, out| send_captured(stream, Track::Voice, out))
-            .register()?;
-        connect(&stream, spa::utils::Direction::Input, 1, pw::stream::StreamFlags::AUTOCONNECT)?;
-        session.run();
-        Ok(())
-    })
-}
-
 /// Streams what every other app plays. Our own playback is left out, otherwise people
-/// would hear themselves echoed back through whoever shares audio.
-pub fn start_system_audio(out: Sender<AudioChunk>) -> Result<AudioHandle> {
+/// would hear themselves echoed back through whoever shares audio. There is never a single
+/// app to pick: the portal does not say which window was shared.
+pub fn start_system_audio(out: Sender<Vec<f32>>, _process_id: Option<u32>) -> Result<AudioHandle> {
     spawn("audio-system", move |session| {
         let node_name = format!("peer-share-system-audio-{}", std::process::id());
-        let stream = capture_stream(session, &node_name, "Screen")?;
+        let stream = capture_stream(session, &node_name)?;
         let _listener = stream
             .add_local_listener_with_user_data(out)
-            .process(|stream, out| send_captured(stream, Track::ScreenAudio, out))
+            .process(|stream, out| send_captured(stream, out))
             .register()?;
         // No AUTOCONNECT: the linker below wires each app to us instead of the session manager.
-        connect(&stream, spa::utils::Direction::Input, 2, pw::stream::StreamFlags::empty())?;
+        connect(&stream, spa::utils::Direction::Input, CHANNELS as u32, pw::stream::StreamFlags::empty())?;
 
         let linker = Rc::new(RefCell::new(Linker::new(session.core.clone(), node_name)));
         let registry = session.core.get_registry_rc()?;
@@ -118,21 +105,21 @@ pub fn start_system_audio(out: Sender<AudioChunk>) -> Result<AudioHandle> {
     })
 }
 
-fn capture_stream(session: &Session, name: &str, role: &str) -> Result<pw::stream::StreamRc> {
+fn capture_stream(session: &Session, name: &str) -> Result<pw::stream::StreamRc> {
     Ok(pw::stream::StreamRc::new(
         session.core.clone(),
         name,
         pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => role,
+            *pw::keys::MEDIA_ROLE => "Screen",
             *pw::keys::NODE_NAME => name,
             *pw::keys::NODE_LATENCY => NODE_LATENCY,
         },
     )?)
 }
 
-fn send_captured(stream: &pw::stream::Stream, track: Track, out: &Sender<AudioChunk>) {
+fn send_captured(stream: &pw::stream::Stream, out: &Sender<Vec<f32>>) {
     let Some(mut buffer) = stream.dequeue_buffer() else { return };
     let Some(data) = buffer.datas_mut().first_mut() else { return };
     let offset = data.chunk().offset() as usize;
@@ -142,7 +129,7 @@ fn send_captured(stream: &pw::stream::Stream, track: Track, out: &Sender<AudioCh
         .chunks_exact(BYTES_PER_SAMPLE)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
-    let _ = out.send(AudioChunk { track, samples });
+    let _ = out.send(samples);
 }
 
 fn connect(

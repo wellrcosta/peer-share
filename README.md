@@ -2,14 +2,14 @@
 
 Lightweight peer-to-peer screen sharing for small groups (up to ~5 people), with no server of its own.
 
-- Pick a nickname and a room name; everyone who types the same room name meets there.
-- Several people can share at the same time; every share shows up as a tile.
-- Voice chat: turn the microphone on from the toolbar (noise suppression included; use headphones, there is no echo cancellation).
-- Share your computer's sound along with the screen, or untick **Share audio** to share the picture only. PeerShare's own playback is never captured, so nobody hears themselves echoed.
-- In the people panel, mute anyone's voice or shared sound separately and set their volume.
-- While sharing, the toolbar says so; tick **Preview** to see a small copy of what you send.
+- Pick a nickname and a room name (or roll a random one); everyone who types the same room name meets there.
+- Add an optional password: it is mixed into the room's encryption key, so without it the room cannot even be found. **Copy invite** puts the room and password on the clipboard.
+- Several people can share at the same time; every share shows up as a tile. Click a tile, or a live person in **People**, to watch that share alone.
+- Share your computer's sound along with the screen, or untick **Share audio** to share the picture only. On Windows, sharing a single window sends only that app's sound; sharing a whole screen (or anything on Linux) sends every app's sound. PeerShare's own playback is never captured, so nobody hears themselves echoed.
+- Mute anyone's shared sound from **People**, or set its volume (up to 200%) above their share. Watch at fit size or 1:1 pixels; the footer shows RTT, jitter and packet loss.
+- On Windows, pick a screen or a single window from PeerShare's own list. While sharing, your stream shows what you send; **Hide preview** saves GPU/CPU without stopping the share.
 - Checks for new releases on start; installed Windows copies update with one click.
-- Click a tile to watch that share alone (click again to go back); F11 toggles fullscreen.
+- F11 (or the fullscreen button) shows only the stage; Esc leaves.
 - Video goes directly between computers (WebRTC via [str0m](https://github.com/algesten/str0m), DTLS/SRTP encrypted).
 - Rooms are found through public Nostr relays. Signaling messages are encrypted with a key derived from the room name and use an ephemeral event kind, so relays neither read nor store them.
 - The screen is encoded once (H.264, screen-content mode) and the same packets go to every viewer.

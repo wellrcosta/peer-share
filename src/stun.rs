@@ -28,7 +28,7 @@ impl Stun {
             let Ok(mut addrs) = tokio::net::lookup_host(server).await else { continue };
             servers.extend(addrs.find(SocketAddr::is_ipv4));
         }
-        let transaction_id = std::array::from_fn(|i| (std::process::id() as u8).wrapping_add(i as u8 * 31));
+        let transaction_id = std::array::from_fn(|i| (std::process::id() as u8).wrapping_add((i as u8).wrapping_mul(31)));
         Stun { servers, transaction_id }
     }
 

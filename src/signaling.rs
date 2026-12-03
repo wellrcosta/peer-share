@@ -26,12 +26,7 @@ pub type PeerId = String;
 pub enum Signal {
     Hello { nick: String, sharing: bool },
     Bye,
-    Offer {
-        sdp: String,
-        /// Mids of the [voice, screen audio] tracks; absent from versions without audio.
-        #[serde(default)]
-        audio: Option<[String; 2]>,
-    },
+    Offer { sdp: String },
     Answer { sdp: String },
 }
 
@@ -51,8 +46,9 @@ pub struct Signaling {
 
 impl Signaling {
     /// Connects to the relays and returns a handle plus a stream of messages for us.
-    pub async fn join(room: &str, my_id: PeerId) -> Result<(Signaling, mpsc::UnboundedReceiver<Envelope>)> {
-        let room_keys = room_keys(room)?;
+    /// An empty password keeps the key of rooms made before passwords existed.
+    pub async fn join(room: &str, password: &str, my_id: PeerId) -> Result<(Signaling, mpsc::UnboundedReceiver<Envelope>)> {
+        let room_keys = room_keys(room, password)?;
         let client = Client::default();
         for relay in RELAYS {
             client.add_relay(relay).await.with_context(|| format!("adding relay {relay}"))?;
@@ -119,8 +115,10 @@ fn open_envelope(event: &Event, room_keys: &Keys) -> Option<Envelope> {
     serde_json::from_str(&json).ok()
 }
 
-fn room_keys(room: &str) -> Result<Keys> {
-    let digest = sha256::Hash::hash(format!("{KEY_DOMAIN}{room}").as_bytes());
+/// Someone with the wrong password derives other keys, so they never even see the room.
+fn room_keys(room: &str, password: &str) -> Result<Keys> {
+    let seed = if password.is_empty() { format!("{KEY_DOMAIN}{room}") } else { format!("{KEY_DOMAIN}{room}\0{password}") };
+    let digest = sha256::Hash::hash(seed.as_bytes());
     let secret = SecretKey::from_slice(digest.as_byte_array())?;
     Ok(Keys::new(secret))
 }

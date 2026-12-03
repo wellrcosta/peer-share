@@ -2,12 +2,13 @@
 //! and holds the state the UI renders.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui;
 
-use crate::audio::{self, AudioChunk, AudioHandle, Mixer};
+use crate::audio::{self, AudioHandle, Mixer};
+use crate::capture::Source;
 use crate::net::{self, NetCommand, NetHandle};
 use crate::receiver;
 use crate::sender::{self, Quality, SendStats, Share};
@@ -19,6 +20,39 @@ pub struct DecodedFrame {
     pub rgba: Vec<u8>,
 }
 
+/// How well this computer can be reached over IPv4, from STUN.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Good,
+    Limited,
+    LanOnly,
+}
+
+#[derive(Clone, Copy)]
+pub struct NetworkStatus {
+    pub ipv4: Reach,
+    /// Why, in a few words, for the tooltip.
+    pub ipv4_detail: &'static str,
+    pub ipv6: bool,
+}
+
+/// Connection quality to one peer, refreshed about once a second.
+#[derive(Clone, Copy, Default)]
+pub struct LinkStats {
+    pub rtt: Option<std::time::Duration>,
+    pub jitter_ms: Option<f32>,
+    /// 0.0..=1.0 of incoming packets lost.
+    pub loss: Option<f32>,
+    pub ipv6: Option<bool>,
+}
+
+/// What arrives from one sharing peer, measured over the last second.
+#[derive(Clone, Copy, Default)]
+pub struct ReceiveStats {
+    pub fps: f32,
+    pub kbps: f32,
+}
+
 pub struct PeerView {
     pub nick: String,
     pub sharing: bool,
@@ -27,13 +61,15 @@ pub struct PeerView {
     pub connecting_since: std::time::Instant,
     /// Newest decoded frame not yet uploaded to the GPU by the UI.
     pub frame: Option<DecodedFrame>,
+    pub link: LinkStats,
+    pub receive: ReceiveStats,
 }
 
 #[derive(Default)]
 pub struct RoomView {
     pub status: String,
-    /// How reachable this computer is (NAT type, IPv6), for debugging connections.
-    pub network: String,
+    /// How reachable this computer is, once known.
+    pub network: Option<NetworkStatus>,
     pub peers: BTreeMap<PeerId, PeerView>,
     pub sharing: bool,
     pub send_stats: SendStats,
@@ -47,8 +83,6 @@ pub struct Shared {
     pub quality: Mutex<Quality>,
     /// Set when a viewer needs a keyframe (new viewer, packet loss); the encoder clears it.
     pub keyframe_wanted: AtomicBool,
-    /// Set by the UI when the local preview is shown; the encoder then also makes thumbnails.
-    pub preview_wanted: AtomicBool,
 }
 
 impl Shared {
@@ -62,21 +96,26 @@ impl Shared {
 
 pub struct Room {
     pub name: String,
+    /// Empty for an open room.
+    pub password: String,
+    /// What the local share shows, when picked from our own list (Windows).
+    pub share_label: Option<String>,
     pub shared: Arc<Shared>,
     net: NetHandle,
     share: Option<Share>,
     pub mixer: Arc<Mixer>,
     /// Feeds the audio encoder; capture streams get clones.
-    audio_in: mpsc::Sender<AudioChunk>,
+    audio_in: mpsc::Sender<Vec<f32>>,
     _playback: Option<AudioHandle>,
-    mic: Option<AudioHandle>,
     system_audio: Option<AudioHandle>,
     /// Whether to send computer sound along with the screen.
     share_audio: bool,
+    /// The app whose sound is shared, when sharing one window; None shares all other apps.
+    shared_process: Option<u32>,
 }
 
 impl Room {
-    pub fn join(ctx: egui::Context, name: String, nick: String, quality: Quality) -> Room {
+    pub fn join(ctx: egui::Context, name: String, password: String, nick: String, quality: Quality) -> Room {
         let shared = Arc::new(Shared {
             ctx,
             view: Mutex::new(RoomView {
@@ -85,28 +124,29 @@ impl Room {
             }),
             quality: Mutex::new(quality),
             keyframe_wanted: AtomicBool::new(false),
-            preview_wanted: AtomicBool::new(false),
         });
         let (video_tx, video_rx) = mpsc::channel();
         receiver::start(video_rx, shared.clone());
         let mixer = Arc::new(Mixer::default());
         let audio_tx = audio::start_decoder(mixer.clone());
-        let net = net::start(name.clone(), nick, shared.clone(), video_tx, audio_tx);
+        let net = net::start(name.clone(), password.clone(), nick, shared.clone(), video_tx, audio_tx);
         let audio_in = audio::start_encoder(net.clone());
         let playback = audio::start_playback(mixer.clone())
             .inspect_err(|error| shared.update(|view| view.status = format!("No audio output: {error:#}")))
             .ok();
         Room {
             name,
+            password,
+            share_label: None,
             shared,
             net,
             share: None,
             mixer,
             audio_in,
             _playback: playback,
-            mic: None,
             system_audio: None,
             share_audio: true,
+            shared_process: None,
         }
     }
 
@@ -114,27 +154,14 @@ impl Room {
         *self.shared.quality.lock().unwrap() = quality;
     }
 
-    pub fn set_preview(&self, enabled: bool) {
-        self.shared.preview_wanted.store(enabled, Ordering::Relaxed);
-    }
-
-    pub fn start_share(&mut self) {
+    /// `source` is None where the system shows its own picker (Linux).
+    pub fn start_share(&mut self, source: Option<Source>) {
+        self.shared_process = source.as_ref().and_then(|source| source.process_id);
+        self.share_label = source.as_ref().map(|source| source.label.clone());
+        self.system_audio = None; // restarted for the new source by sync_system_audio
         self.shared.update(|view| view.sharing = true);
         self.net.send(NetCommand::SetSharing(true));
-        self.share = Some(sender::Share::start(self.shared.clone(), self.net.clone()));
-    }
-
-    pub fn mic_on(&self) -> bool {
-        self.mic.is_some()
-    }
-
-    pub fn set_mic(&mut self, on: bool) {
-        self.mic = None;
-        if on {
-            self.mic = audio::start_mic(self.audio_in.clone())
-                .inspect_err(|error| self.shared.update(|view| view.status = format!("Microphone: {error:#}")))
-                .ok();
-        }
+        self.share = Some(sender::Share::start(self.shared.clone(), self.net.clone(), source));
     }
 
     pub fn share_audio(&self) -> bool {
@@ -154,7 +181,7 @@ impl Room {
         }
         self.system_audio = None;
         if wanted {
-            match audio::start_system_audio(self.audio_in.clone()) {
+            match audio::start_system_audio(self.audio_in.clone(), self.shared_process) {
                 Ok(handle) => self.system_audio = Some(handle),
                 Err(error) => {
                     self.share_audio = false; // don't retry every frame
@@ -173,7 +200,6 @@ impl Room {
 impl Drop for Room {
     fn drop(&mut self) {
         self.share = None;
-        self.mic = None;
         self.system_audio = None;
         self.net.send(NetCommand::Leave);
     }
@@ -201,8 +227,8 @@ mod tests {
     #[ignore = "needs internet access to Nostr relays and STUN"]
     fn two_peers_connect_and_stream_video() {
         let name = format!("e2e-{}", std::process::id());
-        let alice = Room::join(egui::Context::default(), name.clone(), "alice".into(), Quality::Text720);
-        let bob = Room::join(egui::Context::default(), name, "bob".into(), Quality::Text720);
+        let alice = Room::join(egui::Context::default(), name.clone(), String::new(), "alice".into(), Quality::Text720);
+        let bob = Room::join(egui::Context::default(), name, String::new(), "bob".into(), Quality::Text720);
 
         let connected = |room: &Room, nick: &str| {
             let view = room.shared.view.lock().unwrap();
@@ -235,13 +261,11 @@ mod tests {
         };
         assert_eq!((received.width, received.height), (width, height));
 
-        // Voice: a second of tone through the real encoder thread reaches bob's mixer.
+        // Sound: a second of stereo tone through the real encoder thread reaches bob's mixer.
         let alice_id = bob.shared.view.lock().unwrap().peers.iter().find(|(_, p)| p.nick == "alice").map(|(id, _)| id.clone()).unwrap();
-        let tone: Vec<f32> = (0..48_000).map(|i| 0.2 * (i as f32 * 0.0576).sin()).collect();
-        alice.audio_in.send(AudioChunk { track: audio::Track::Voice, samples: tone }).unwrap();
-        wait_for("bob to receive alice's voice", Duration::from_secs(10), || {
-            bob.mixer.has_track(&alice_id, audio::Track::Voice)
-        });
+        let tone: Vec<f32> = (0..2 * 48_000).map(|i| 0.2 * ((i / 2) as f32 * 0.0576).sin()).collect();
+        alice.audio_in.send(tone).unwrap();
+        wait_for("bob to receive alice's sound", Duration::from_secs(10), || bob.mixer.has_track(&alice_id));
 
         // Video goes peer to peer and can beat the relayed "sharing" announcement.
         wait_for("bob to see alice sharing", Duration::from_secs(10), || {

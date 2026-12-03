@@ -19,9 +19,9 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use crate::audio::{AudioMsg, Track};
+use crate::audio::AudioMsg;
 use crate::receiver::ReceiverMsg;
-use crate::room::{PeerView, Shared};
+use crate::room::{LinkStats, NetworkStatus, PeerView, Reach, Shared};
 use crate::signaling::{Envelope, PeerId, Signal, Signaling};
 use crate::stun::Stun;
 
@@ -33,12 +33,16 @@ const STUN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Home routers and carrier NATs forget idle UDP mappings after ~30 s.
 const STUN_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_DATAGRAM: usize = 2000;
+/// How often str0m reports RTT, jitter and loss for the UI.
+const STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// RTP clock of H.264 video, to turn jitter into milliseconds.
+const VIDEO_CLOCK_KHZ: f32 = 90.0;
 
 pub enum NetCommand {
     /// One encoded H.264 frame, sent as-is to every connected peer.
     Video(Arc<[u8]>),
-    /// One Opus packet of local audio.
-    Audio(Track, Arc<[u8]>),
+    /// One Opus packet of local computer sound.
+    Audio(Arc<[u8]>),
     SetSharing(bool),
     Leave,
 }
@@ -56,6 +60,7 @@ impl NetHandle {
 
 pub fn start(
     room: String,
+    password: String,
     nick: String,
     shared: Arc<Shared>,
     video_out: Sender<ReceiverMsg>,
@@ -69,7 +74,7 @@ pub fn start(
                 .enable_all()
                 .build()
                 .expect("failed to build network runtime");
-            if let Err(error) = runtime.block_on(run(room, nick, &shared, video_out, audio_out, commands_rx)) {
+            if let Err(error) = runtime.block_on(run(room, password, nick, &shared, video_out, audio_out, commands_rx)) {
                 shared.update(|view| view.status = format!("Network error: {error:#}"));
             }
         })
@@ -79,6 +84,7 @@ pub fn start(
 
 async fn run(
     room: String,
+    password: String,
     nick: String,
     shared: &Shared,
     video_out: Sender<ReceiverMsg>,
@@ -87,10 +93,10 @@ async fn run(
 ) -> Result<()> {
     let my_id = random_peer_id();
     let sockets = open_sockets().await?;
-    let (signaling, mut signals) = Signaling::join(&room, my_id.clone()).await?;
+    let (signaling, mut signals) = Signaling::join(&room, &password, my_id.clone()).await?;
     shared.update(|view| {
         view.status = "Waiting for others to join…".into();
-        view.network = sockets.summary.clone();
+        view.network = Some(sockets.network);
     });
 
     let mut net = Net {
@@ -133,7 +139,7 @@ async fn run(
             Some(envelope) = signals.recv() => net.handle_signal(envelope),
             command = commands.recv() => match command {
                 Some(NetCommand::Video(packet)) => net.send_video(packet),
-                Some(NetCommand::Audio(track, packet)) => net.send_audio(track, packet),
+                Some(NetCommand::Audio(packet)) => net.send_audio(packet),
                 Some(NetCommand::SetSharing(sharing)) => {
                     net.sharing = sharing;
                     net.announce();
@@ -170,8 +176,8 @@ struct Sockets {
     v6: Option<Arc<UdpSocket>>,
     public_addr: Option<SocketAddr>,
     stun: Stun,
-    /// One line about how reachable we are, shown in the UI to help debug failed connections.
-    summary: String,
+    /// How reachable we are, shown in the UI to help debug failed connections.
+    network: NetworkStatus,
 }
 
 /// Binds the shared UDP sockets and learns our public IPv4 address via STUN.
@@ -183,22 +189,26 @@ async fn open_sockets() -> Result<Sockets> {
     let stun = Stun::resolve().await;
     let answers = stun.discover(&socket, STUN_TIMEOUT).await;
     let public_addr = answers.first().copied();
-    let ipv4 = match public_addr {
-        None => "IPv4: no STUN reply (LAN only)",
-        Some(_) if answers.iter().any(|addr| Some(*addr) != public_addr) => "IPv4: strict NAT",
-        Some(public) if public == v4_local => "IPv4: public",
-        Some(_) => "IPv4: NAT ok",
+    let (ipv4, ipv4_detail) = match public_addr {
+        None => (Reach::LanOnly, "no STUN reply (LAN only)"),
+        Some(_) if answers.iter().any(|addr| Some(*addr) != public_addr) => (Reach::Limited, "strict NAT"),
+        Some(public) if public == v4_local => (Reach::Good, "public address"),
+        Some(_) => (Reach::Good, "NAT ok"),
     };
 
     let v6 = open_ipv6_socket().await.map(Arc::new);
-    let ipv6 = if v6.is_some() { "IPv6: yes" } else { "IPv6: no" };
+    let network = NetworkStatus {
+        ipv4,
+        ipv4_detail,
+        ipv6: v6.is_some(),
+    };
     Ok(Sockets {
         v4: Arc::new(socket),
         v4_local,
         v6,
         public_addr,
         stun,
-        summary: format!("{ipv4} · {ipv6}"),
+        network,
     })
 }
 
@@ -227,42 +237,10 @@ fn random_peer_id() -> PeerId {
     format!("{:016x}", RandomState::new().hash_one(Instant::now()))
 }
 
-/// Where each audio track travels in one connection.
-#[derive(Clone, Copy)]
-struct AudioMids {
-    voice: Mid,
-    screen: Mid,
-}
-
-impl AudioMids {
-    fn from_signal(mids: &[String; 2]) -> Self {
-        Self {
-            voice: Mid::from(mids[0].as_str()),
-            screen: Mid::from(mids[1].as_str()),
-        }
-    }
-
-    fn to_signal(self) -> [String; 2] {
-        [self.voice.to_string(), self.screen.to_string()]
-    }
-
-    fn mid(self, track: Track) -> Mid {
-        match track {
-            Track::Voice => self.voice,
-            Track::ScreenAudio => self.screen,
-        }
-    }
-
-    fn track(self, mid: Mid) -> Option<Track> {
-        [Track::Voice, Track::ScreenAudio].into_iter().find(|track| self.mid(*track) == mid)
-    }
-}
-
 struct Peer {
     rtc: Rtc,
     video_mid: Option<Mid>,
-    /// None when the other side runs a version without audio.
-    audio: Option<AudioMids>,
+    audio_mid: Option<Mid>,
     pending_offer: Option<SdpPendingOffer>,
     created_at: Instant,
     connected: bool,
@@ -271,11 +249,11 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(rtc: Rtc, video_mid: Option<Mid>, audio: Option<AudioMids>, pending_offer: Option<SdpPendingOffer>) -> Self {
+    fn new(rtc: Rtc, video_mid: Option<Mid>, audio_mid: Option<Mid>, pending_offer: Option<SdpPendingOffer>) -> Self {
         Self {
             rtc,
             video_mid,
-            audio,
+            audio_mid,
             pending_offer,
             created_at: Instant::now(),
             connected: false,
@@ -320,7 +298,7 @@ impl Net<'_> {
         match envelope.signal {
             Signal::Hello { nick, sharing } => self.on_hello(&from, nick, sharing),
             Signal::Bye => self.remove_peer(&from),
-            Signal::Offer { sdp, audio } => self.on_offer(&from, &sdp, audio.as_ref().map(AudioMids::from_signal)),
+            Signal::Offer { sdp } => self.on_offer(&from, &sdp),
             Signal::Answer { sdp } => self.on_answer(&from, &sdp),
         }
     }
@@ -360,25 +338,18 @@ impl Net<'_> {
         let mut rtc = self.new_rtc();
         let mut change = rtc.sdp_api();
         let video = change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
-        let audio = AudioMids {
-            voice: change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None),
-            screen: change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None),
-        };
+        let audio = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
         let Some((offer, pending)) = change.apply() else { return };
         self.peers.insert(to.clone(), Peer::new(rtc, Some(video), Some(audio), Some(pending)));
-        let signal = Signal::Offer {
-            sdp: offer.to_sdp_string(),
-            audio: Some(audio.to_signal()),
-        };
-        self.signaling.send(Some(to), signal);
+        self.signaling.send(Some(to), Signal::Offer { sdp: offer.to_sdp_string() });
     }
 
-    fn on_offer(&mut self, from: &PeerId, sdp: &str, audio: Option<AudioMids>) {
+    fn on_offer(&mut self, from: &PeerId, sdp: &str) {
         let Ok(offer) = SdpOffer::from_sdp_string(sdp) else { return };
         let mut rtc = self.new_rtc();
         let Ok(answer) = rtc.sdp_api().accept_offer(offer) else { return };
         // Replaces any stale connection: the offerer only re-offers when ours failed.
-        self.peers.insert(from.clone(), Peer::new(rtc, None, audio, None));
+        self.peers.insert(from.clone(), Peer::new(rtc, None, None, None));
         self.shared.update(|view| {
             view.peers.entry(from.clone()).or_insert_with(new_peer_view);
         });
@@ -400,6 +371,7 @@ impl Net<'_> {
             .clear_codecs()
             .enable_h264(true)
             .enable_opus(true, false)
+            .set_stats_interval(Some(STATS_INTERVAL))
             .build(Instant::now());
         for candidate in self.local_candidates() {
             rtc.add_local_candidate(candidate);
@@ -502,18 +474,28 @@ impl Net<'_> {
             }
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => peer.closed = true,
             Event::MediaAdded(media) if media.kind == MediaKind::Video => peer.video_mid = Some(media.mid),
+            Event::MediaAdded(media) if media.kind == MediaKind::Audio => peer.audio_mid = Some(media.mid),
             Event::MediaData(data) if Some(data.mid) == peer.video_mid => {
                 if !data.contiguous {
                     request_keyframe(peer); // lost packets: decoder needs a fresh start
                 }
                 let _ = self.video_out.send(ReceiverMsg::Video(id.clone(), data.data));
             }
-            Event::MediaData(data) => {
-                if let Some(track) = peer.audio.and_then(|audio| audio.track(data.mid)) {
-                    let _ = self.audio_out.send(AudioMsg::Packet(id.clone(), track, data.data));
-                }
+            Event::MediaData(data) if Some(data.mid) == peer.audio_mid => {
+                let _ = self.audio_out.send(AudioMsg::Packet(id.clone(), data.data));
             }
             Event::KeyframeRequest(_) => self.shared.keyframe_wanted.store(true, Ordering::Relaxed),
+            Event::PeerStats(stats) => {
+                let pair = stats.selected_candidate_pair.as_ref();
+                self.update_link(id, |link| {
+                    link.rtt = pair.and_then(|pair| pair.current_round_trip_time).or(stats.rtt).or(link.rtt);
+                    link.loss = stats.ingress_loss_fraction.or(link.loss);
+                    link.ipv6 = pair.map(|pair| pair.local.addr.is_ipv6());
+                });
+            }
+            Event::MediaIngressStats(stats) if Some(stats.mid) == peer.video_mid => {
+                self.update_link(id, |link| link.jitter_ms = Some(stats.jitter as f32 / VIDEO_CLOCK_KHZ));
+            }
             _ => {}
         }
     }
@@ -588,13 +570,13 @@ impl Net<'_> {
         }
     }
 
-    fn send_audio(&mut self, track: Track, packet: Arc<[u8]>) {
+    fn send_audio(&mut self, packet: Arc<[u8]>) {
         let now = Instant::now();
         let ticks_48khz = self.started.elapsed().as_micros() as u64 * 48 / 1000;
         let rtp_time = MediaTime::new(ticks_48khz, Frequency::FORTY_EIGHT_KHZ);
 
         for (id, peer) in self.peers.iter_mut().filter(|(_, peer)| peer.connected) {
-            let Some(mid) = peer.audio.map(|audio| audio.mid(track)) else { continue };
+            let Some(mid) = peer.audio_mid else { continue };
             let Some(writer) = peer.rtc.writer(mid) else { continue };
             let Some(pt) = writer.payload_params().find(|p| p.spec().codec == Codec::Opus).map(|p| p.pt()) else {
                 continue;
@@ -603,6 +585,16 @@ impl Net<'_> {
                 eprintln!("[net] sending audio to {id} failed: {error}");
             }
         }
+    }
+}
+
+impl Net<'_> {
+    fn update_link(&self, id: &PeerId, change: impl FnOnce(&mut LinkStats)) {
+        self.shared.update(|view| {
+            if let Some(peer_view) = view.peers.get_mut(id) {
+                change(&mut peer_view.link);
+            }
+        });
     }
 }
 
@@ -624,5 +616,7 @@ fn new_peer_view() -> PeerView {
         connected: false,
         connecting_since: Instant::now(),
         frame: None,
+        link: LinkStats::default(),
+        receive: Default::default(),
     }
 }

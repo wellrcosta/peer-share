@@ -1,6 +1,6 @@
 [package]
 name = "peer-share"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -8,7 +8,6 @@ anyhow = "1.0.105"
 bitcoin_hashes = "1.2"
 eframe = "0.38"
 fast_image_resize = "6.2.0"
-nnnoiseless = { version = "0.5", default-features = false }
 nostr = { version = "0.45", features = ["nip44"] }
 nostr-sdk = "0.45"
 openh264 = "0.9"

@@ -13,14 +13,14 @@ use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, UsageType};
 use openh264::formats::{BgraSliceU8, YUVBuffer};
 
-use crate::capture::{self, CaptureHandle, Frame};
+use crate::capture::{self, CaptureHandle, Frame, Source};
 use crate::net::{NetCommand, NetHandle};
 use crate::room::{DecodedFrame, Shared};
 
 const STATS_WINDOW: Duration = Duration::from_secs(1);
-/// The local preview only confirms what is being sent, so it stays small and slow.
-const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
-const PREVIEW_MAX_WIDTH: u32 = 480;
+/// The local preview fills the stage, so it needs some detail, but not the full frame rate.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
+const PREVIEW_MAX_WIDTH: u32 = 1280;
 /// Safety net so a viewer that missed every keyframe request still recovers.
 const KEYFRAME_INTERVAL_SECS: u32 = 10;
 
@@ -83,13 +83,14 @@ pub struct Share {
 }
 
 impl Share {
-    pub fn start(shared: Arc<Shared>, net: NetHandle) -> Share {
+    /// `source` is None where the system shows its own picker (Linux).
+    pub fn start(shared: Arc<Shared>, net: NetHandle, source: Option<Source>) -> Share {
         // Capacity 1 + drop-when-full in capture = always encode the newest frame.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(1);
         let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
 
         let error_shared = shared.clone();
-        let capture = capture::start(frame_tx, recycle_rx, move |error| {
+        let capture = capture::start(source, frame_tx, recycle_rx, move |error| {
             error_shared.update(|view| view.status = error);
         });
 
@@ -205,7 +206,9 @@ fn run_encoder(frames: Receiver<Frame>, recycle: Sender<Vec<u8>>, shared: &Share
         let prepare_start = Instant::now();
         let (width, height) = target_size(frame.width, frame.height, quality);
         let pixels = scale_frame(&mut resizer, &frame, width, height, &mut scaled)?;
-        if shared.preview_wanted.load(Ordering::Relaxed) && last_preview.is_none_or(|at| at.elapsed() >= PREVIEW_INTERVAL) {
+        // Always made, so ticking Preview shows the screen at once even when nothing on it moves
+        // (Linux sends no frames for an unchanged screen).
+        if last_preview.is_none_or(|at| at.elapsed() >= PREVIEW_INTERVAL) {
             last_preview = Some(Instant::now());
             let preview = thumbnail(&mut resizer, pixels, width, height)?;
             shared.update(|view| view.self_preview = Some(preview));

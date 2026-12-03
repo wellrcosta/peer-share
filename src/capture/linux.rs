@@ -11,7 +11,7 @@ use pipewire as pw;
 use pw::spa;
 use pw::spa::param::video::VideoFormat;
 
-use super::Frame;
+use super::{Frame, Source};
 
 const BYTES_PER_PIXEL: usize = 4;
 
@@ -27,9 +27,15 @@ impl Drop for CaptureHandle {
     }
 }
 
+/// The portal shows its own picker, so there is nothing to list.
+pub fn list_sources() -> Option<Vec<Source>> {
+    None
+}
+
 /// Opens the system screen picker and streams frames until the handle is dropped.
 /// Frames are dropped (not queued) when the consumer is busy, to keep latency low.
 pub fn start(
+    _source: Option<Source>,
     frames: SyncSender<Frame>,
     recycled: Receiver<Vec<u8>>,
     on_error: impl Fn(String) + Send + 'static,
