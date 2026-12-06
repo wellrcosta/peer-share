@@ -1,8 +1,10 @@
 //! Checks GitHub for a newer release. Copies installed with the Windows installer can update
 //! themselves; everything else gets a link to the release page.
+//! The same answer's Date header tells whether this computer's clock is wrong.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -10,6 +12,13 @@ use eframe::egui;
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/wellrcosta/peer-share/releases/latest";
 const INSTALLER_ASSET: &str = "peer-share-setup-windows-x86_64.exe";
 const USER_AGENT: &str = "peer-share-updater";
+/// Relays drop room messages from clocks off by more than about a minute, so others never see us.
+const CLOCK_TOLERANCE_SECS: i64 = 30;
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// Seconds this computer's clock is ahead of GitHub's (negative = behind), once known.
+// ponytail: global, set once per run by the update check; nothing else measures time.
+static CLOCK_OFFSET: OnceLock<i64> = OnceLock::new();
 
 #[derive(Clone)]
 pub struct Release {
@@ -37,19 +46,19 @@ pub fn check_in_background(ctx: egui::Context) -> Updates {
             // Offline or rate limited: no notice, nothing else to do.
             if let Ok(Some(release)) = fetch_newer_release() {
                 *result.lock().unwrap() = UpdateState::Available(release);
-                ctx.request_repaint();
             }
+            ctx.request_repaint();
         })
         .expect("failed to spawn update thread");
     updates
 }
 
 fn fetch_newer_release() -> Result<Option<Release>> {
-    let body = ureq::get(LATEST_RELEASE_API)
-        .header("User-Agent", USER_AGENT)
-        .call()?
-        .body_mut()
-        .read_to_string()?;
+    let mut response = ureq::get(LATEST_RELEASE_API).header("User-Agent", USER_AGENT).call()?;
+    if let Some(date) = response.headers().get("date").and_then(|value| value.to_str().ok()) {
+        record_clock_offset(date);
+    }
+    let body = response.body_mut().read_to_string()?;
     let json: serde_json::Value = serde_json::from_str(&body)?;
     let tag = json["tag_name"].as_str().context("release has no tag")?;
     if !is_newer(tag, env!("CARGO_PKG_VERSION")) {
@@ -67,6 +76,53 @@ fn fetch_newer_release() -> Result<Option<Release>> {
         page_url: json["html_url"].as_str().unwrap_or_default().to_owned(),
         installer_url,
     }))
+}
+
+fn record_clock_offset(server_date: &str) {
+    let Some(server) = parse_http_date(server_date) else { return };
+    let Ok(local) = SystemTime::now().duration_since(UNIX_EPOCH) else { return };
+    let _ = CLOCK_OFFSET.set(local.as_secs() as i64 - server);
+}
+
+/// A warning when this computer's clock is too far off for rooms to work.
+pub fn clock_warning() -> Option<String> {
+    let offset = *CLOCK_OFFSET.get()?;
+    if offset.abs() <= CLOCK_TOLERANCE_SECS {
+        return None;
+    }
+    let direction = if offset > 0 { "ahead" } else { "behind" };
+    Some(format!(
+        "This computer's clock is {} {direction}. Turn on automatic time in the system settings, or others may not see you in rooms.",
+        human_duration(offset.unsigned_abs())
+    ))
+}
+
+fn human_duration(seconds: u64) -> String {
+    match seconds {
+        0..120 => format!("{seconds} seconds"),
+        120..7200 => format!("{} minutes", seconds / 60),
+        _ => format!("{} hours", seconds / 3600),
+    }
+}
+
+/// Unix seconds of an IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT"), what HTTP servers send.
+fn parse_http_date(date: &str) -> Option<i64> {
+    let [_, day, month, year, time, "GMT"] = date.split_whitespace().collect::<Vec<_>>()[..] else { return None };
+    let month = MONTHS.iter().position(|name| *name == month)? as i64 + 1;
+    let (day, year): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
+    let mut clock = time.split(':').map(|part| part.parse::<i64>().ok());
+    let (hours, minutes, seconds) = (clock.next()??, clock.next()??, clock.next()??);
+    Some(days_from_civil(year, month, day) * 86_400 + hours * 3600 + minutes * 60 + seconds)
+}
+
+/// Days since 1970-01-01 of a Gregorian date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1; // counted from March 1st
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn is_newer(tag: &str, current: &str) -> bool {
@@ -144,5 +200,13 @@ mod tests {
         assert!(!is_newer("v0.1.2", "0.1.2"));
         assert!(!is_newer("v0.1.1", "0.1.2"));
         assert!(!is_newer("nightly", "0.1.2"));
+    }
+
+    #[test]
+    fn parses_http_dates() {
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Tue, 29 Feb 2028 23:59:59 GMT"), Some(1_835_481_599));
+        assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
     }
 }

@@ -6,14 +6,14 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::format::Codec;
-use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
+use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use tokio::net::UdpSocket;
@@ -63,7 +63,7 @@ pub fn start(
     password: String,
     nick: String,
     shared: Arc<Shared>,
-    video_out: Sender<ReceiverMsg>,
+    video_out: SyncSender<ReceiverMsg>,
     audio_out: Sender<AudioMsg>,
 ) -> NetHandle {
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
@@ -87,7 +87,7 @@ async fn run(
     password: String,
     nick: String,
     shared: &Shared,
-    video_out: Sender<ReceiverMsg>,
+    video_out: SyncSender<ReceiverMsg>,
     audio_out: Sender<AudioMsg>,
     mut commands: mpsc::UnboundedReceiver<NetCommand>,
 ) -> Result<()> {
@@ -246,6 +246,8 @@ struct Peer {
     connected: bool,
     closed: bool,
     last_keyframe_request: Option<Instant>,
+    /// The decoder fell behind and video was dropped: skip frames until a keyframe.
+    awaiting_keyframe: bool,
 }
 
 impl Peer {
@@ -259,6 +261,7 @@ impl Peer {
             connected: false,
             closed: false,
             last_keyframe_request: None,
+            awaiting_keyframe: false,
         }
     }
 }
@@ -277,7 +280,7 @@ struct Net<'a> {
     last_seen: HashMap<PeerId, Instant>,
     signaling: Signaling,
     shared: &'a Shared,
-    video_out: Sender<ReceiverMsg>,
+    video_out: SyncSender<ReceiverMsg>,
     audio_out: Sender<AudioMsg>,
 }
 
@@ -479,7 +482,7 @@ impl Net<'_> {
                 if !data.contiguous {
                     request_keyframe(peer); // lost packets: decoder needs a fresh start
                 }
-                let _ = self.video_out.send(ReceiverMsg::Video(id.clone(), data.data));
+                forward_video(peer, id, data, &self.video_out);
             }
             Event::MediaData(data) if Some(data.mid) == peer.audio_mid => {
                 let _ = self.audio_out.send(AudioMsg::Packet(id.clone(), data.data));
@@ -595,6 +598,21 @@ impl Net<'_> {
                 change(&mut peer_view.link);
             }
         });
+    }
+}
+
+/// Hands a frame to the decoder without ever queueing more than it holds. Once a frame is
+/// dropped, the following ones depend on it, so everything is skipped until a keyframe.
+/// No keyframe is requested: that would cost every other viewer too. The sender's periodic
+/// keyframe (`KEYFRAME_INTERVAL_SECS`) resumes this viewer alone.
+fn forward_video(peer: &mut Peer, id: &PeerId, data: MediaData, video_out: &SyncSender<ReceiverMsg>) {
+    if peer.awaiting_keyframe && !data.is_keyframe() {
+        return;
+    }
+    match video_out.try_send(ReceiverMsg::Video(id.clone(), data.data.into())) {
+        Ok(()) => peer.awaiting_keyframe = false,
+        Err(TrySendError::Full(_)) => peer.awaiting_keyframe = true,
+        Err(TrySendError::Disconnected(_)) => {}
     }
 }
 

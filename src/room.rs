@@ -125,7 +125,7 @@ impl Room {
             quality: Mutex::new(quality),
             keyframe_wanted: AtomicBool::new(false),
         });
-        let (video_tx, video_rx) = mpsc::channel();
+        let (video_tx, video_rx) = mpsc::sync_channel(receiver::QUEUE_FRAMES);
         receiver::start(video_rx, shared.clone());
         let mixer = Arc::new(Mixer::default());
         let audio_tx = audio::start_decoder(mixer.clone());

@@ -6,6 +6,7 @@ use eframe::egui::{self, Align, CornerRadius, Margin, RichText, Stroke};
 
 use super::theme::{self, icon};
 use super::{App, update_notice};
+use crate::update;
 
 const CARD_WIDTH: f32 = 360.0;
 const FIELD_HEIGHT: f32 = 36.0;
@@ -41,6 +42,10 @@ impl App {
             }
             ui.add_space(12.0);
             update_notice(ui, &self.updates);
+            if let Some(warning) = update::clock_warning() {
+                ui.set_max_width(CARD_WIDTH);
+                ui.label(RichText::new(warning).size(12.0).color(theme::WARN));
+            }
             ui.data_mut(|data| data.insert_temp(height_id, ui.cursor().top() - top));
         }));
     }

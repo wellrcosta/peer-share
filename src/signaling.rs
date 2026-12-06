@@ -1,7 +1,8 @@
 //! Room signaling over public Nostr relays: no server of our own.
 //! Everything is signed and NIP-44 encrypted with a key derived from the room name,
 //! so relays (and anyone not knowing the room name) see only opaque blobs.
-//! Events use an ephemeral kind: relays forward them live and never store them.
+//! Events use an ephemeral kind: relays forward them live and never store them, so the
+//! subscription needs no `since` (which would compare against each peer's own clock).
 
 use anyhow::{Context, Result};
 use bitcoin_hashes::sha256;
@@ -57,8 +58,7 @@ impl Signaling {
 
         let filter = Filter::new()
             .author(room_keys.public_key())
-            .kind(Kind::Custom(EVENT_KIND))
-            .since(Timestamp::now());
+            .kind(Kind::Custom(EVENT_KIND));
         client.subscribe(filter).await.context("subscribing to room")?;
 
         let (tx, rx) = mpsc::unbounded_channel();
