@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 bitcoin_hashes = "1.2"
-eframe = { version = "0.38", features = ["persistence"] }
+eframe = { version = "0.38", features = ["glow", "persistence"] }
 fast_image_resize = "6.2.0"
 nostr = { version = "0.45", features = ["nip44"] }
 nostr-sdk = "0.45"

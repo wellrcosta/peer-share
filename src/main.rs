@@ -31,6 +31,9 @@ fn main() -> eframe::Result {
             // Matches the .desktop file name, so Linux desktops show the right icon.
             .with_app_id("peer-share")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon is a valid PNG")),
+        // On Windows wgpu loses the GPU after idle/driver resets and egui-wgpu panics; OpenGL recovers.
+        #[cfg(windows)]
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     let result = eframe::run_native(
