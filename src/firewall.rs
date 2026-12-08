@@ -1,19 +1,30 @@
-//! Windows only: lets the user allow PeerShare through Windows Defender Firewall from the app.
-//! Windows asks on first run by itself; this covers the case where that prompt was dismissed,
-//! which leaves block rules behind that win over any allow rule.
+//! Windows only: tells whether Windows Defender Firewall blocks PeerShare, and lets the user
+//! allow it from the app. Uses the firewall's own COM API (INetFwPolicy2), like any installer.
+//! Windows asks on first run by itself; dismissing that prompt leaves block rules behind,
+//! which win over any allow rule.
 
-use std::io;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use base64::Engine;
+use eframe::egui;
+use windows::Win32::Foundation::{CloseHandle, VARIANT_FALSE, VARIANT_TRUE};
+use windows::Win32::NetworkManagement::WindowsFirewall::{
+    INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_PROFILE_TYPE2, NET_FW_PROFILE2_ALL,
+    NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN, NetFwPolicy2, NetFwRule,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IDispatch};
+use windows::Win32::System::Ole::IEnumVARIANT;
+use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH};
+use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::core::{BSTR, Interface, PCWSTR, Result, w};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// Exit code of the check script when inbound connections to this app are blocked.
-const BLOCKED_EXIT_CODE: i32 = 3;
+/// Argument of the elevated copy of this app that only adds the firewall rule, then exits.
+pub const ALLOW_ARG: &str = "--allow-firewall";
+const RULE_NAME: &str = "PeerShare";
 const RECHECK_EVERY: Duration = Duration::from_secs(10);
 
 static BLOCKED: AtomicBool = AtomicBool::new(false);
@@ -24,63 +35,184 @@ pub fn is_blocked() -> bool {
 }
 
 /// Checks the firewall in the background and keeps checking until this app is allowed.
-pub fn watch(ctx: eframe::egui::Context) {
-    let spawned = thread::Builder::new().name("firewall-check".into()).spawn(move || {
+pub fn watch(ctx: egui::Context) {
+    spawn("firewall-check", move || {
         while check_blocked() {
-            BLOCKED.store(true, Ordering::Relaxed);
-            ctx.request_repaint();
+            set_blocked(true, &ctx);
             thread::sleep(RECHECK_EVERY);
         }
-        BLOCKED.store(false, Ordering::Relaxed);
-        ctx.request_repaint();
+        set_blocked(false, &ctx);
     });
-    if let Err(error) = spawned {
-        eprintln!("[firewall] could not start check: {error}");
+}
+
+/// Shows the UAC prompt and runs an elevated copy of this app that adds the allow rule,
+/// then checks again so the warning goes away at once.
+pub fn allow_this_app(ctx: egui::Context) {
+    spawn("firewall-allow", move || {
+        if let Err(error) = run_elevated_copy() {
+            eprintln!("[firewall] could not allow PeerShare: {error}"); // includes a cancelled UAC prompt
+        }
+        set_blocked(check_blocked(), &ctx);
+    });
+}
+
+/// Entry point of the elevated copy: disables block rules for this app and adds one allow rule.
+pub fn run_allow_mode() -> i32 {
+    match allow_in_firewall() {
+        Ok(()) => 0,
+        Err(error) => {
+            crate::crash::log(&format!("[firewall] adding the rule failed: {error}"));
+            1
+        }
     }
 }
 
-/// Blocked when the firewall is on and this exe has a block rule or no allow rule.
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(error) = thread::Builder::new().name(name.into()).spawn(work) {
+        eprintln!("[firewall] could not start {name}: {error}");
+    }
+}
+
+fn set_blocked(blocked: bool, ctx: &egui::Context) {
+    BLOCKED.store(blocked, Ordering::Relaxed);
+    ctx.request_repaint();
+}
+
 /// Any failure to check counts as allowed, so a broken check never nags.
-// ponytail: reads local rules only and ignores per-profile rules; group policy rules are not seen.
 fn check_blocked() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let script = format!(
-        "$p = '{}'\n\
-         if (-not (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object {{ $_.Enabled -eq 'True' }})) {{ exit 0 }}\n\
-         $rules = @(Get-NetFirewallApplicationFilter -Program $p -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object {{ $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' }})\n\
-         if (($rules | Where-Object Action -eq 'Block') -or -not ($rules | Where-Object Action -eq 'Allow')) {{ exit {BLOCKED_EXIT_CODE} }}\n\
-         exit 0\n",
-        exe.display().to_string().replace('\'', "''")
-    );
-    Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encode_command(&script)])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|output| output.status.code() == Some(BLOCKED_EXIT_CODE))
+    is_blocked_now().unwrap_or_else(|error| {
+        eprintln!("[firewall] check failed: {error}");
+        false
+    })
 }
 
-/// Replaces this executable's firewall rules with one inbound allow rule.
-/// Shows the UAC prompt; returns once the prompt is shown, not when the rule exists.
-pub fn allow_this_app() -> io::Result<()> {
-    let exe = std::env::current_exe()?.display().to_string().replace('\'', "''");
-    let script = format!(
-        "$p = '{exe}'\n\
-         Get-NetFirewallApplicationFilter -Program $p | Get-NetFirewallRule | Remove-NetFirewallRule\n\
-         New-NetFirewallRule -DisplayName 'PeerShare' -Direction Inbound -Program $p -Action Allow -Profile Any | Out-Null\n"
-    );
-    let encoded = encode_command(&script);
-    let elevate = format!(
-        "Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{encoded}'"
-    );
-    Command::new("powershell")
-        .args(["-NoProfile", "-Command", &elevate])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
+/// Blocked when the firewall is on for the active network and an enabled inbound rule for
+/// this exe blocks it, or none allows it.
+// ponytail: ignores "block all incoming connections" and rules that name the exe through env vars.
+fn is_blocked_now() -> Result<bool> {
+    let policy = open_policy()?;
+    let active = unsafe { policy.CurrentProfileTypes()? };
+    let firewall_on = active_profiles(active)
+        .into_iter()
+        .any(|profile| unsafe { policy.get_FirewallEnabled(profile) }.is_ok_and(|on| on.as_bool()));
+    if !firewall_on {
+        return Ok(false);
+    }
+    let (mut has_allow, mut has_block) = (false, false);
+    for rule in inbound_rules_for_this_exe(&policy)? {
+        let applies = unsafe { rule.Profiles()? } & active != 0;
+        if !applies {
+            continue;
+        }
+        let action = unsafe { rule.Action()? };
+        has_allow |= action == NET_FW_ACTION_ALLOW;
+        has_block |= action == NET_FW_ACTION_BLOCK;
+    }
+    Ok(has_block || !has_allow)
 }
 
-/// -EncodedCommand (base64 of UTF-16LE) sidesteps quoting through two command lines.
-fn encode_command(script: &str) -> String {
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    base64::engine::general_purpose::STANDARD.encode(utf16)
+fn allow_in_firewall() -> Result<()> {
+    let policy = open_policy()?;
+    let mut has_allow = false;
+    for rule in inbound_rules_for_this_exe(&policy)? {
+        if unsafe { rule.Action()? } == NET_FW_ACTION_BLOCK {
+            unsafe { rule.SetEnabled(VARIANT_FALSE)? };
+        } else if unsafe { rule.Profiles()? } == NET_FW_PROFILE2_ALL.0 {
+            has_allow = true;
+        }
+    }
+    if has_allow {
+        return Ok(());
+    }
+    let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)? };
+    unsafe {
+        rule.SetName(&BSTR::from(RULE_NAME))?;
+        rule.SetApplicationName(&BSTR::from(this_exe().to_string_lossy().as_ref()))?;
+        rule.SetDirection(NET_FW_RULE_DIR_IN)?;
+        rule.SetAction(NET_FW_ACTION_ALLOW)?;
+        rule.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
+        rule.SetEnabled(VARIANT_TRUE)?;
+        policy.Rules()?.Add(&rule)
+    }
+}
+
+fn open_policy() -> Result<INetFwPolicy2> {
+    unsafe {
+        // Already initialized on this thread is fine.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
+    }
+}
+
+fn active_profiles(active: i32) -> Vec<NET_FW_PROFILE_TYPE2> {
+    [NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC]
+        .into_iter()
+        .filter(|profile| active & profile.0 != 0)
+        .collect()
+}
+
+/// Enabled inbound rules whose program is this executable.
+fn inbound_rules_for_this_exe(policy: &INetFwPolicy2) -> Result<Vec<INetFwRule>> {
+    let exe = this_exe();
+    let rules = unsafe { policy.Rules()?._NewEnum()? }.cast::<IEnumVARIANT>()?;
+    let mut found = Vec::new();
+    loop {
+        let mut item = [VARIANT::default()];
+        let mut fetched = 0;
+        let _ = unsafe { rules.Next(&mut item, &mut fetched) };
+        if fetched == 0 {
+            return Ok(found);
+        }
+        let Some(rule) = rule_from_variant(&item[0]) else { continue };
+        if is_enabled_inbound_for(&rule, &exe) {
+            found.push(rule);
+        }
+    }
+}
+
+fn rule_from_variant(item: &VARIANT) -> Option<INetFwRule> {
+    unsafe {
+        let inner = &item.Anonymous.Anonymous;
+        if inner.vt != VT_DISPATCH {
+            return None;
+        }
+        let dispatch: &Option<IDispatch> = &inner.Anonymous.pdispVal;
+        dispatch.as_ref()?.cast().ok()
+    }
+}
+
+fn is_enabled_inbound_for(rule: &INetFwRule, exe: &Path) -> bool {
+    unsafe {
+        let enabled = rule.Enabled().is_ok_and(|on| on.as_bool());
+        let inbound = rule.Direction().is_ok_and(|direction| direction == NET_FW_RULE_DIR_IN);
+        let program = rule.ApplicationName().map(|name| name.to_string()).unwrap_or_default();
+        enabled && inbound && program.eq_ignore_ascii_case(&exe.to_string_lossy())
+    }
+}
+
+fn this_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_default()
+}
+
+/// Runs this exe again as administrator with `ALLOW_ARG` and waits for it.
+/// A GUI-subsystem exe opens no console, so the user sees only the UAC prompt.
+fn run_elevated_copy() -> Result<()> {
+    let exe: Vec<u16> = this_exe().as_os_str().encode_wide().chain([0]).collect();
+    let args: Vec<u16> = ALLOW_ARG.encode_utf16().chain([0]).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info)?;
+        if !info.hProcess.is_invalid() {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            let _ = CloseHandle(info.hProcess);
+        }
+    }
+    Ok(())
 }

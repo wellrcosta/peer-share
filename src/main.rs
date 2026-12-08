@@ -18,6 +18,10 @@ mod update;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if std::env::args().any(|arg| arg == firewall::ALLOW_ARG) {
+        std::process::exit(firewall::run_allow_mode());
+    }
     let crash_notice = crash::install();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

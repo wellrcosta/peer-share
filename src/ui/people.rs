@@ -190,10 +190,8 @@ fn connection_hint(ui: &mut egui::Ui, stuck: &str) {
                         .color(theme::TEXT_MUTED),
                 );
                 #[cfg(windows)]
-                if theme::button(ui, "Allow through firewall", &theme::SECONDARY, 26.0).clicked()
-                    && let Err(error) = crate::firewall::allow_this_app()
-                {
-                    eprintln!("[firewall] could not ask for permission: {error}");
+                if theme::button(ui, "Allow through firewall", &theme::SECONDARY, 26.0).clicked() {
+                    crate::firewall::allow_this_app(ui.ctx().clone());
                 }
             });
     });
