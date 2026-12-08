@@ -87,7 +87,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let clicked = if sharing {
                     let opacity = theme::pulse(ui);
-                    let text = RichText::new(format!("●  Stop sharing")).color(theme::DANGER.gamma_multiply(opacity.max(0.8)));
+                    let text = RichText::new("●  Stop sharing").color(theme::DANGER.gamma_multiply(opacity.max(0.8)));
                     theme::button(ui, text, &theme::danger_soft(), 26.0).clicked()
                 } else {
                     theme::button(ui, theme::with_icon(icon::MONITOR, "Share screen"), &theme::PRIMARY, 26.0).clicked()

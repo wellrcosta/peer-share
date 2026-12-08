@@ -613,7 +613,7 @@ fn forward_video(peer: &mut Peer, id: &PeerId, data: MediaData, video_out: &Sync
     if peer.awaiting_keyframe && !data.is_keyframe() {
         return;
     }
-    match video_out.try_send(ReceiverMsg::Video(id.clone(), data.data.into())) {
+    match video_out.try_send(ReceiverMsg::Video(id.clone(), data.data)) {
         Ok(()) => peer.awaiting_keyframe = false,
         Err(TrySendError::Full(_)) => peer.awaiting_keyframe = true,
         Err(TrySendError::Disconnected(_)) => {}
