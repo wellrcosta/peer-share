@@ -9,6 +9,7 @@ use eframe::egui;
 
 use crate::audio::{self, AudioHandle, Mixer};
 use crate::capture::Source;
+use crate::crash;
 use crate::net::{self, NetCommand, NetHandle};
 use crate::receiver;
 use crate::sender::{self, Quality, SendStats, Share};
@@ -112,6 +113,9 @@ pub struct Room {
     share_audio: bool,
     /// The app whose sound is shared, when sharing one window; None shares all other apps.
     shared_process: Option<u32>,
+    nick: String,
+    /// Sharing state last handed to the crash handler, to notice when sharing ends on its own.
+    remembered_sharing: bool,
 }
 
 impl Room {
@@ -129,12 +133,12 @@ impl Room {
         receiver::start(video_rx, shared.clone());
         let mixer = Arc::new(Mixer::default());
         let audio_tx = audio::start_decoder(mixer.clone());
-        let net = net::start(name.clone(), password.clone(), nick, shared.clone(), video_tx, audio_tx);
+        let net = net::start(name.clone(), password.clone(), nick.clone(), shared.clone(), video_tx, audio_tx);
         let audio_in = audio::start_encoder(net.clone());
         let playback = audio::start_playback(mixer.clone())
             .inspect_err(|error| shared.update(|view| view.status = format!("No audio output: {error:#}")))
             .ok();
-        Room {
+        let room = Room {
             name,
             password,
             share_label: None,
@@ -147,11 +151,32 @@ impl Room {
             system_audio: None,
             share_audio: true,
             shared_process: None,
-        }
+            nick,
+            remembered_sharing: false,
+        };
+        room.remember_for_restart();
+        room
     }
 
     pub fn set_quality(&self, quality: Quality) {
         *self.shared.quality.lock().unwrap() = quality;
+        self.remember_for_restart();
+    }
+
+    /// Called on every change that a restart after a GPU crash should bring back.
+    fn remember_for_restart(&self) {
+        let sharing = self.shared.view.lock().unwrap().sharing;
+        crash::set_current_room(Some(crash::Rejoin {
+            room: self.name.clone(),
+            password: self.password.clone(),
+            nick: self.nick.clone(),
+            quality: *self.shared.quality.lock().unwrap(),
+            share_audio: self.share_audio,
+            sharing: sharing.then(|| crash::SharedSource {
+                label: self.share_label.clone(),
+                process_id: self.shared_process,
+            }),
+        }));
     }
 
     /// `source` is None where the system shows its own picker (Linux).
@@ -162,6 +187,8 @@ impl Room {
         self.shared.update(|view| view.sharing = true);
         self.net.send(NetCommand::SetSharing(true));
         self.share = Some(sender::Share::start(self.shared.clone(), self.net.clone(), source));
+        self.remembered_sharing = true;
+        self.remember_for_restart();
     }
 
     pub fn share_audio(&self) -> bool {
@@ -170,12 +197,19 @@ impl Room {
 
     pub fn set_share_audio(&mut self, on: bool) {
         self.share_audio = on;
+        self.remember_for_restart();
     }
 
     /// Runs the computer sound capture exactly while sharing with audio on. Called every UI frame,
     /// because sharing can also end on its own (picker cancelled, window closed).
     pub fn sync_system_audio(&mut self) {
-        let wanted = self.share_audio && self.shared.view.lock().unwrap().sharing;
+        let sharing = self.shared.view.lock().unwrap().sharing;
+        // Sharing also ends from the capture side (stop button, closed window, cancelled picker).
+        if sharing != self.remembered_sharing {
+            self.remembered_sharing = sharing;
+            self.remember_for_restart();
+        }
+        let wanted = self.share_audio && sharing;
         if wanted == self.system_audio.is_some() {
             return;
         }
@@ -185,6 +219,7 @@ impl Room {
                 Ok(handle) => self.system_audio = Some(handle),
                 Err(error) => {
                     self.share_audio = false; // don't retry every frame
+                    self.remember_for_restart();
                     self.shared.update(|view| view.status = format!("Computer sound: {error:#}"));
                 }
             }
@@ -199,6 +234,7 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
+        crash::set_current_room(None);
         self.share = None;
         self.system_audio = None;
         self.net.send(NetCommand::Leave);

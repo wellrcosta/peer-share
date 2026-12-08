@@ -7,10 +7,43 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 const MARKER_PREFIX: &str = "peer-share-running-";
+/// Unix seconds of recent automatic restarts, comma separated, passed from each run to the next.
+const RESTARTS_ENV: &str = "PEER_SHARE_RESTARTS";
+/// The room to rejoin after an automatic restart, as JSON.
+const REJOIN_ENV: &str = "PEER_SHARE_REJOIN";
+/// More restarts than this within `RESTART_WINDOW_SECS` means restarting does not help: stay closed.
+const MAX_RESTARTS: usize = 3;
+const RESTART_WINDOW_SECS: u64 = 60;
+
+/// Graphics card and backend in use, added to each logged panic.
+static GPU: OnceLock<String> = OnceLock::new();
+/// The room we are in, so a restart can rejoin it.
+static CURRENT_ROOM: Mutex<Option<Rejoin>> = Mutex::new(None);
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Rejoin {
+    pub room: String,
+    pub password: String,
+    pub nick: String,
+    pub quality: crate::sender::Quality,
+    pub share_audio: bool,
+    /// What we were sharing; None when not sharing.
+    pub sharing: Option<SharedSource>,
+}
+
+/// Enough to find the same screen or window again in a fresh source list.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SharedSource {
+    /// None where the system picker chose it (Linux): that picker is shown again.
+    pub label: Option<String>,
+    pub process_id: Option<u32>,
+}
 
 /// This instance's marker, kept open so its lock lives as long as the process.
 static MARKER: Mutex<Option<(File, PathBuf)>> = Mutex::new(None);
@@ -21,7 +54,7 @@ pub fn log_path() -> PathBuf {
 
 /// Appends one line to the crash log; never fails loudly, it runs while things are breaking.
 pub fn log(message: &str) {
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let seconds = unix_now();
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path()) {
         let _ = writeln!(file, "[unix {seconds}] {message}");
     }
@@ -43,6 +76,21 @@ pub fn install() -> Option<String> {
     })
 }
 
+pub fn set_gpu(description: String) {
+    let _ = GPU.set(description);
+}
+
+/// Remembered so an automatic restart can bring the user back into the room.
+pub fn set_current_room(room: Option<Rejoin>) {
+    *CURRENT_ROOM.lock().unwrap_or_else(|e| e.into_inner()) = room;
+}
+
+/// Some when this run is an automatic restart; carries the room to rejoin, if any.
+pub fn restarted() -> Option<Option<Rejoin>> {
+    std::env::var_os(RESTARTS_ENV)?;
+    Some(std::env::var(REJOIN_ENV).ok().and_then(|json| serde_json::from_str(&json).ok()))
+}
+
 /// Call right before the process exits on purpose.
 pub fn clean_exit() {
     if let Some((file, path)) = MARKER.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -55,9 +103,49 @@ fn log_panics() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
-        log(&format!("[{thread}] {info}"));
+        let gpu = GPU.get().map(|gpu| format!(" (GPU: {gpu})")).unwrap_or_default();
+        log(&format!("[{thread}] {info}{gpu}"));
+        // ponytail: matched by file path; egui-wgpu panics instead of recovering a lost GPU.
+        if info.location().is_some_and(|location| location.file().contains("wgpu")) {
+            restart_after_gpu_loss();
+        }
         default_hook(info);
     }));
+}
+
+/// Starts a fresh copy of the app, the way a browser restarts its GPU process after a driver
+/// reset, unless that already happened too often in the last minute.
+fn restart_after_gpu_loss() {
+    let now = unix_now();
+    let mut restarts: Vec<u64> = std::env::var(RESTARTS_ENV)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|time| time.parse().ok())
+        .filter(|time| now.saturating_sub(*time) < RESTART_WINDOW_SECS)
+        .collect();
+    if restarts.len() >= MAX_RESTARTS {
+        log("[restart] graphics failed again right after restarting; staying closed");
+        return;
+    }
+    restarts.push(now);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let times = restarts.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    let mut command = std::process::Command::new(exe);
+    command.env(RESTARTS_ENV, times);
+    let room = CURRENT_ROOM.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match room.and_then(|room| serde_json::to_string(&room).ok()) {
+        Some(json) => command.env(REJOIN_ENV, json),
+        None => command.env_remove(REJOIN_ENV),
+    };
+    // Handled: the new copy must not report this run as an unexpected close.
+    clean_exit();
+    if let Err(error) = command.spawn() {
+        log(&format!("[restart] could not start a new copy: {error}"));
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0)
 }
 
 /// Deletes markers whose owner is gone; true when there was one.

@@ -80,13 +80,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: egui::Context, storage: Option<&dyn eframe::Storage>, crash_notice: Option<String>) -> Self {
+    pub fn new(
+        ctx: egui::Context,
+        storage: Option<&dyn eframe::Storage>,
+        crash_notice: Option<String>,
+        restarted: Option<Option<crate::crash::Rejoin>>,
+    ) -> Self {
         theme::install(&ctx);
         #[cfg(windows)]
         crate::firewall::watch(ctx.clone());
         let settings: Settings = storage.and_then(|storage| eframe::get_value(storage, SETTINGS_KEY)).unwrap_or_default();
         let last = settings.rooms.iter().find(|room| room.name == settings.last_room);
-        Self {
+        let mut app = Self {
             nick: settings.nick,
             password: last.map(|room| room.password.clone()).unwrap_or_default(),
             save_room: last.is_some(),
@@ -97,15 +102,42 @@ impl App {
             room: None,
             textures: HashMap::new(),
             focused: None,
-            preview: true,
+            preview: false,
             preview_texture: None,
             actual_size: false,
             theater: false,
             picking: None,
             toast: None,
             last_status: String::new(),
-            updates: update::check_in_background(ctx),
+            updates: update::check_in_background(ctx.clone()),
             crash_notice,
+        };
+        if let Some(rejoin) = restarted {
+            app.resume_after_restart(&ctx, rejoin);
+        }
+        app
+    }
+
+    /// After an automatic restart, says why the window blinked and goes back into the room.
+    fn resume_after_restart(&mut self, ctx: &egui::Context, rejoin: Option<crate::crash::Rejoin>) {
+        self.show_toast("PeerShare restarted after a graphics driver reset");
+        let Some(rejoin) = rejoin else { return };
+        self.save_room = self.saved_rooms.iter().any(|room| room.name == rejoin.room);
+        self.room_name = rejoin.room;
+        self.password = rejoin.password;
+        self.nick = rejoin.nick;
+        self.quality = rejoin.quality;
+        self.join(ctx);
+        let Some(room) = &mut self.room else { return };
+        room.set_share_audio(rejoin.share_audio);
+        let Some(shared) = rejoin.sharing else { return };
+        match capture::list_sources() {
+            // The system picker (Linux) never says what was chosen: ask again.
+            None => room.start_share(None),
+            Some(mut sources) => match find_same_source(&sources, &shared) {
+                Some(index) => room.start_share(Some(sources.swap_remove(index))),
+                None => self.show_toast("PeerShare restarted; pick what to share again"),
+            },
         }
     }
 
@@ -347,5 +379,39 @@ fn update_notice(ui: &mut egui::Ui, updates: &update::Updates) {
         UpdateState::Failed(error) => {
             ui.label(egui::RichText::new(format!("Update failed: {error}")).size(12.0).color(theme::WARN));
         }
+    }
+}
+
+/// Same name first; a window whose title changed is still found through its app's process id,
+/// which survives our restart. Screens have no process id and match by name only.
+fn find_same_source(sources: &[capture::Source], shared: &crate::crash::SharedSource) -> Option<usize> {
+    let same_name = |source: &capture::Source| shared.label.as_deref() == Some(source.label.as_str());
+    let same_app = |source: &capture::Source| shared.process_id.is_some() && source.process_id == shared.process_id;
+    sources
+        .iter()
+        .position(|source| same_name(source) && source.process_id == shared.process_id)
+        .or_else(|| sources.iter().position(same_app))
+}
+
+// Source carries a Windows-only capture target, so it can only be built by hand elsewhere.
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use crate::crash::SharedSource;
+
+    fn source(label: &str, process_id: Option<u32>) -> capture::Source {
+        capture::Source { label: label.into(), process_id }
+    }
+
+    #[test]
+    fn finds_the_same_source_after_a_restart() {
+        let sources = [source("Screen 1", None), source("Docs - Browser", Some(7)), source("Mail - Browser", Some(7))];
+        let shared = |label: &str, process_id| SharedSource { label: Some(label.into()), process_id };
+
+        assert_eq!(find_same_source(&sources, &shared("Screen 1", None)), Some(0));
+        assert_eq!(find_same_source(&sources, &shared("Mail - Browser", Some(7))), Some(2));
+        // The window's title changed while we restarted: same app still matches.
+        assert_eq!(find_same_source(&sources, &shared("Chat - Browser", Some(7))), Some(1));
+        assert_eq!(find_same_source(&sources, &shared("Screen 2", None)), None);
     }
 }
