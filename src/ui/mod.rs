@@ -82,6 +82,8 @@ pub struct App {
 impl App {
     pub fn new(ctx: egui::Context, storage: Option<&dyn eframe::Storage>, crash_notice: Option<String>) -> Self {
         theme::install(&ctx);
+        #[cfg(windows)]
+        crate::firewall::watch(ctx.clone());
         let settings: Settings = storage.and_then(|storage| eframe::get_value(storage, SETTINGS_KEY)).unwrap_or_default();
         let last = settings.rooms.iter().find(|room| room.name == settings.last_room);
         Self {

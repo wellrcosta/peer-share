@@ -84,6 +84,12 @@ fn record_clock_offset(server_date: &str) {
     let _ = CLOCK_OFFSET.set(local.as_secs() as i64 - server);
 }
 
+/// Unix seconds by GitHub's clock when known, else this computer's: relays judge events by it.
+pub fn corrected_unix_now() -> u64 {
+    let local = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64);
+    (local - CLOCK_OFFSET.get().copied().unwrap_or(0)).max(0) as u64
+}
+
 /// A warning when this computer's clock is too far off for rooms to work.
 pub fn clock_warning() -> Option<String> {
     let offset = *CLOCK_OFFSET.get()?;

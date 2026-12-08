@@ -510,8 +510,12 @@ impl Net<'_> {
             // Presence stays: the offerer re-offers on the next hello.
             self.shared.update(|view| {
                 if let Some(peer_view) = view.peers.get_mut(&id) {
+                    // Restart the wait only after a drop: a peer that never connected keeps its
+                    // original time, so the firewall hint does not vanish on each retry.
+                    if peer_view.connected {
+                        peer_view.connecting_since = Instant::now();
+                    }
                     peer_view.connected = false;
-                    peer_view.connecting_since = Instant::now();
                     peer_view.frame = None;
                 }
             });

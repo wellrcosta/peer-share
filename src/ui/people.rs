@@ -45,9 +45,10 @@ impl App {
             (std::iter::once(me).chain(others).collect::<Vec<_>>(), stuck)
         };
 
+        let show_hint = !stuck.is_empty() || firewall_blocked();
         panel_header(ui, &people);
         let streams = self.streams();
-        egui::ScrollArea::vertical().auto_shrink(false).max_height(ui.available_height() - if stuck.is_empty() { 0.0 } else { 120.0 }).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink(false).max_height(ui.available_height() - if show_hint { 120.0 } else { 0.0 }).show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin::same(8)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for person in &people {
@@ -59,7 +60,7 @@ impl App {
                 }
             });
         });
-        if !stuck.is_empty() {
+        if show_hint {
             connection_hint(ui, &stuck.join(", "));
         }
     }
@@ -177,10 +178,14 @@ fn connection_hint(ui: &mut egui::Ui, stuck: &str) {
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let text = format!("{}  Can't reach {stuck} yet.", icon::WARNING);
-                ui.label(RichText::new(text).size(12.0).color(theme::WARN));
+                let (title, detail) = if firewall_blocked() {
+                    ("Windows Firewall is blocking PeerShare.".to_owned(), "Others can't connect to you until you allow it.")
+                } else {
+                    (format!("Can't reach {stuck} yet."), "Everyone on Windows must allow PeerShare through the firewall.")
+                };
+                ui.label(RichText::new(format!("{}  {title}", icon::WARNING)).size(12.0).color(theme::WARN));
                 ui.label(
-                    RichText::new("Everyone on Windows must allow PeerShare through the firewall.")
+                    RichText::new(detail)
                         .size(11.0)
                         .color(theme::TEXT_MUTED),
                 );
@@ -192,4 +197,11 @@ fn connection_hint(ui: &mut egui::Ui, stuck: &str) {
                 }
             });
     });
+}
+
+fn firewall_blocked() -> bool {
+    #[cfg(windows)]
+    return crate::firewall::is_blocked();
+    #[cfg(not(windows))]
+    false
 }

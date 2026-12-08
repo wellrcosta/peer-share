@@ -85,7 +85,11 @@ impl Signaling {
         let json = serde_json::to_string(envelope)?;
         let secret = self.room_keys.secret_key();
         let content = nip44::encrypt(secret, &self.room_keys.public_key(), json, nip44::Version::V2)?;
-        let event = EventBuilder::new(Kind::Custom(EVENT_KIND), content).finalize(&self.room_keys)?;
+        // A skewed local clock would get the event rejected by relays.
+        let created_at = Timestamp::from_secs(crate::update::corrected_unix_now());
+        let event = EventBuilder::new(Kind::Custom(EVENT_KIND), content)
+            .custom_created_at(created_at)
+            .finalize(&self.room_keys)?;
         self.client.send_event(&event).await?;
         Ok(())
     }
