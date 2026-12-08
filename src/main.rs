@@ -1,6 +1,7 @@
 // Release builds on Windows open no console window next to the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adaptive;
 mod audio;
 mod capture;
 mod crash;
@@ -23,6 +24,8 @@ fn main() -> eframe::Result {
         std::process::exit(firewall::run_allow_mode());
     }
     let crash_notice = crash::install();
+    // TLS to the signaling server: pick rustls' crypto once, before any connection.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let restarted = crash::restarted();
     if restarted.is_some() {
         // A driver that just reset may need a moment before it hands out a GPU again.

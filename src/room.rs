@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui;
 
+use crate::adaptive::Adapter;
 use crate::audio::{self, AudioHandle, Mixer};
 use crate::capture::Source;
 use crate::crash;
@@ -81,7 +82,11 @@ pub struct RoomView {
 pub struct Shared {
     pub ctx: egui::Context,
     pub view: Mutex<RoomView>,
+    /// What the encoders use: the user's pick, or lower while `adapter` says so.
     pub quality: Mutex<Quality>,
+    pub adapter: Mutex<Adapter>,
+    /// Worst packet loss reported by the viewers of our share, 0.0..=1.0.
+    pub viewer_loss: Mutex<f32>,
     /// Set when a viewer needs a keyframe (new viewer, packet loss); the encoder clears it.
     pub keyframe_wanted: AtomicBool,
 }
@@ -127,6 +132,8 @@ impl Room {
                 ..Default::default()
             }),
             quality: Mutex::new(quality),
+            adapter: Mutex::new(Adapter::new(quality)),
+            viewer_loss: Mutex::new(0.0),
             keyframe_wanted: AtomicBool::new(false),
         });
         let (video_tx, video_rx) = mpsc::sync_channel(receiver::QUEUE_FRAMES);
@@ -158,7 +165,9 @@ impl Room {
         room
     }
 
+    /// The user's pick: the new ceiling for automatic quality, which starts over from it.
     pub fn set_quality(&self, quality: Quality) {
+        *self.shared.adapter.lock().unwrap() = Adapter::new(quality);
         *self.shared.quality.lock().unwrap() = quality;
         self.remember_for_restart();
     }
@@ -170,7 +179,7 @@ impl Room {
             room: self.name.clone(),
             password: self.password.clone(),
             nick: self.nick.clone(),
-            quality: *self.shared.quality.lock().unwrap(),
+            quality: self.shared.adapter.lock().unwrap().ceiling(),
             share_audio: self.share_audio,
             sharing: sharing.then(|| crash::SharedSource {
                 label: self.share_label.clone(),
@@ -184,6 +193,11 @@ impl Room {
         self.shared_process = source.as_ref().and_then(|source| source.process_id);
         self.share_label = source.as_ref().map(|source| source.label.clone());
         self.system_audio = None; // restarted for the new source by sync_system_audio
+        // Each share starts from the user's pick again.
+        let ceiling = self.shared.adapter.lock().unwrap().ceiling();
+        *self.shared.adapter.lock().unwrap() = Adapter::new(ceiling);
+        *self.shared.quality.lock().unwrap() = ceiling;
+        *self.shared.viewer_loss.lock().unwrap() = 0.0; // reports from an earlier share are stale
         self.shared.update(|view| view.sharing = true);
         self.net.send(NetCommand::SetSharing(true));
         self.share = Some(sender::Share::start(self.shared.clone(), self.net.clone(), source));
@@ -258,10 +272,11 @@ mod tests {
         }
     }
 
-    /// Two rooms in one process, over the real public relays and real UDP: needs internet.
+    /// Two rooms in one process, over the real signaling server and real UDP: needs internet.
     #[test]
-    #[ignore = "needs internet access to Nostr relays and STUN"]
+    #[ignore = "needs internet access to the signaling server and STUN"]
     fn two_peers_connect_and_stream_video() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let name = format!("e2e-{}", std::process::id());
         let alice = Room::join(egui::Context::default(), name.clone(), String::new(), "alice".into(), Quality::Text720);
         let bob = Room::join(egui::Context::default(), name, String::new(), "bob".into(), Quality::Text720);

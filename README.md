@@ -12,7 +12,7 @@ Lightweight peer-to-peer screen sharing for small groups (up to ~5 people), with
 - Checks for new releases on start; installed Windows copies update with one click.
 - F11 (or the fullscreen button) shows only the stage; Esc leaves.
 - Video goes directly between computers (WebRTC via [str0m](https://github.com/algesten/str0m), DTLS/SRTP encrypted).
-- Rooms are found through public Nostr relays. Signaling messages are encrypted with a key derived from the room name and use an ephemeral event kind, so relays neither read nor store them.
+- Rooms are found through a small signaling server, [peer-share-signal](https://github.com/wellrcosta/peer-share-signal). It only sees a hash of the room name and password; signaling messages are encrypted end to end with a key derived from both.
 - The screen is encoded once (H.264, screen-content mode) and the same packets go to every viewer.
 
 ## Download
@@ -49,7 +49,7 @@ cargo build --release
 
 Windows builds with the stable MSVC toolchain, no extra dependencies.
 
-The network end-to-end test talks to the public relays, so it is opt-in:
+The network end-to-end tests talk to the public signaling server and STUN, so they are opt-in:
 
 ```sh
 cargo test --release -- --ignored

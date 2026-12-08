@@ -202,9 +202,10 @@ impl App {
 
     fn local_footer(&self, ui: &mut egui::Ui) {
         let stats = self.send_stats();
+        let (quality, lowered) = self.quality_in_use();
         let (health, color) = if stats.fps <= 0.0 {
             ("Waiting for frames", theme::WARN)
-        } else if stats.struggling(self.quality) {
+        } else if stats.struggling(quality) {
             ("PC can't keep up · try a lower quality", theme::DANGER)
         } else {
             ("Encoder healthy", theme::OK)
@@ -213,7 +214,16 @@ impl App {
         theme::dot(ui, color, 3.0);
         ui.label(theme::mono(health, 11.0).color(color));
         ui.label(theme::mono("|", 11.0).color(theme::TEXT_FAINT));
-        ui.label(theme::mono(self.quality.label(), 11.0).color(theme::TEXT_SOFT));
+        match lowered {
+            Some(reason) => {
+                let text = format!("{} · lowered ({})", quality.label(), reason.label());
+                let hint = format!("Automatically lowered from {} for everyone watching; it goes back up once things stay stable.", self.quality.label());
+                ui.label(theme::mono(&text, 11.0).color(theme::WARN)).on_hover_text(hint);
+            }
+            None => {
+                ui.label(theme::mono(quality.label(), 11.0).color(theme::TEXT_SOFT));
+            }
+        }
         if stats.fps > 0.0 {
             let encoder = if stats.hardware { "GPU encoder" } else { "CPU encoder" };
             ui.label(theme::mono("|", 11.0).color(theme::TEXT_FAINT));
@@ -312,6 +322,15 @@ impl App {
         let Some(room) = &self.room else { return Default::default() };
         let view = room.shared.view.lock().unwrap();
         view.peers.get(id).map(|peer| (peer.link, peer.receive)).unwrap_or_default()
+    }
+
+    /// The quality the encoder really uses, and why it is below the user's pick, if it is.
+    fn quality_in_use(&self) -> (crate::sender::Quality, Option<crate::adaptive::Reason>) {
+        let Some(room) = &self.room else { return (self.quality, None) };
+        match room.shared.adapter.lock().unwrap().lowered() {
+            Some((quality, reason)) => (quality, Some(reason)),
+            None => (self.quality, None),
+        }
     }
 
     fn send_stats(&self) -> crate::sender::SendStats {

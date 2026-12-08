@@ -22,11 +22,10 @@ use tokio::sync::mpsc;
 use crate::audio::AudioMsg;
 use crate::receiver::ReceiverMsg;
 use crate::room::{LinkStats, NetworkStatus, PeerView, Reach, Shared};
-use crate::signaling::{Envelope, PeerId, Signal, Signaling};
+use crate::signaling::{Envelope, PeerId, Signal, SignalEvent, Signaling};
 use crate::stun::Stun;
 
-const PRESENCE_INTERVAL: Duration = Duration::from_secs(3);
-const PRESENCE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A connection still not up after this long is offered again.
 const OFFER_RETRY_AFTER: Duration = Duration::from_secs(8);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const STUN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -110,7 +109,6 @@ async fn run(
         stun: sockets.stun,
         started: Instant::now(),
         peers: HashMap::new(),
-        last_seen: HashMap::new(),
         signaling,
         shared,
         video_out,
@@ -121,10 +119,10 @@ async fn run(
     let (socket, socket6) = (sockets.v4, sockets.v6);
     let mut buf = vec![0u8; MAX_DATAGRAM];
     let mut buf6 = vec![0u8; MAX_DATAGRAM];
-    let mut next_presence = Instant::now() + PRESENCE_INTERVAL;
+    let mut next_retry = Instant::now() + OFFER_RETRY_AFTER;
     let mut next_stun = Instant::now() + STUN_REFRESH_INTERVAL;
     loop {
-        let deadline = net.drive().min(next_presence).min(next_stun);
+        let deadline = net.drive().min(next_retry).min(next_stun);
         tokio::select! {
             received = socket.recv_from(&mut buf) => {
                 let (len, source) = received.context("receiving from UDP socket")?;
@@ -136,7 +134,10 @@ async fn run(
                     net.handle_packet(&buf6[..len], source);
                 }
             }
-            Some(envelope) = signals.recv() => net.handle_signal(envelope),
+            Some(event) = signals.recv() => match event {
+                SignalEvent::Message(envelope) => net.handle_signal(envelope),
+                SignalEvent::Rejoined { peers } => net.on_rejoined(&peers),
+            },
             command = commands.recv() => match command {
                 Some(NetCommand::Video(packet)) => net.send_video(packet),
                 Some(NetCommand::Audio(packet)) => net.send_audio(packet),
@@ -153,17 +154,15 @@ async fn run(
                     net.stun.send(&net.socket);
                     next_stun = now + STUN_REFRESH_INTERVAL;
                 }
-                if now >= next_presence {
-                    net.announce();
-                    net.expire_silent_peers(now);
-                    next_presence = now + PRESENCE_INTERVAL;
+                if now >= next_retry {
+                    net.retry_offers();
+                    next_retry = now + OFFER_RETRY_AFTER;
                 }
             }
         }
     }
 
-    net.signaling.send(None, Signal::Bye);
-    tokio::time::sleep(Duration::from_millis(500)).await; // let the goodbye reach the relays
+    // Closing our connection is how the server tells the room we left.
     net.signaling.shutdown().await;
     Ok(())
 }
@@ -248,6 +247,8 @@ struct Peer {
     last_keyframe_request: Option<Instant>,
     /// The decoder fell behind and video was dropped: skip frames until a keyframe.
     awaiting_keyframe: bool,
+    /// Share of our video packets this viewer reports lost, 0.0..=1.0.
+    video_loss: Option<f32>,
 }
 
 impl Peer {
@@ -262,6 +263,7 @@ impl Peer {
             closed: false,
             last_keyframe_request: None,
             awaiting_keyframe: false,
+            video_loss: None,
         }
     }
 }
@@ -277,7 +279,6 @@ struct Net<'a> {
     stun: Stun,
     started: Instant,
     peers: HashMap<PeerId, Peer>,
-    last_seen: HashMap<PeerId, Instant>,
     signaling: Signaling,
     shared: &'a Shared,
     video_out: SyncSender<ReceiverMsg>,
@@ -297,7 +298,6 @@ impl Net<'_> {
 
     fn handle_signal(&mut self, envelope: Envelope) {
         let from = envelope.from;
-        self.last_seen.insert(from.clone(), Instant::now());
         match envelope.signal {
             Signal::Hello { nick, sharing } => self.on_hello(&from, nick, sharing),
             Signal::Bye => self.remove_peer(&from),
@@ -393,21 +393,29 @@ impl Net<'_> {
         candidates
     }
 
-    fn expire_silent_peers(&mut self, now: Instant) {
-        let silent: Vec<PeerId> = self
-            .last_seen
-            .iter()
-            .filter(|(_, seen)| now.duration_since(**seen) > PRESENCE_TIMEOUT)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in silent {
-            self.remove_peer(&id);
+    /// Back on the server after losing it: drop whoever left meanwhile and say hello again,
+    /// since the others may have dropped us.
+    fn on_rejoined(&mut self, present: &[PeerId]) {
+        let known: Vec<PeerId> = self.shared.view.lock().unwrap().peers.keys().cloned().collect();
+        for id in known.iter().filter(|id| !present.contains(id)) {
+            self.remove_peer(id);
+        }
+        self.announce();
+    }
+
+    /// Offers again to peers whose connection never came up; only the lower id offers.
+    fn retry_offers(&mut self) {
+        let known: Vec<PeerId> = self.shared.view.lock().unwrap().peers.keys().cloned().collect();
+        for id in known {
+            if self.my_id < id && self.needs_offer(&id) {
+                self.send_offer(&id);
+            }
         }
     }
 
     fn remove_peer(&mut self, id: &PeerId) {
         self.peers.remove(id);
-        self.last_seen.remove(id);
+        self.report_viewer_loss();
         self.shared.update(|view| view.peers.remove(id));
         let _ = self.video_out.send(ReceiverMsg::Gone(id.clone()));
         let _ = self.audio_out.send(AudioMsg::Gone(id.clone()));
@@ -499,15 +507,31 @@ impl Net<'_> {
             Event::MediaIngressStats(stats) if Some(stats.mid) == peer.video_mid => {
                 self.update_link(id, |link| link.jitter_ms = Some(stats.jitter as f32 / VIDEO_CLOCK_KHZ));
             }
+            Event::MediaEgressStats(stats) if Some(stats.mid) == peer.video_mid => {
+                peer.video_loss = stats.loss.or(peer.video_loss);
+                self.report_viewer_loss();
+            }
             _ => {}
         }
     }
 
+    /// The worst loss among connected viewers drives the automatic share quality.
+    fn report_viewer_loss(&self) {
+        let worst = self
+            .peers
+            .values()
+            .filter(|peer| peer.connected)
+            .filter_map(|peer| peer.video_loss)
+            .fold(0.0, f32::max);
+        *self.shared.viewer_loss.lock().unwrap() = worst;
+    }
+
     fn drop_closed_peers(&mut self) {
         let closed: Vec<PeerId> = self.peers.iter().filter(|(_, p)| p.closed).map(|(id, _)| id.clone()).collect();
+        let any_closed = !closed.is_empty();
         for id in closed {
             self.peers.remove(&id);
-            // Presence stays: the offerer re-offers on the next hello.
+            // Presence stays: the offerer re-offers on its next retry.
             self.shared.update(|view| {
                 if let Some(peer_view) = view.peers.get_mut(&id) {
                     // Restart the wait only after a drop: a peer that never connected keeps its
@@ -521,6 +545,9 @@ impl Net<'_> {
             });
             let _ = self.audio_out.send(AudioMsg::Gone(id.clone()));
             let _ = self.video_out.send(ReceiverMsg::Gone(id));
+        }
+        if any_closed {
+            self.report_viewer_loss();
         }
     }
 

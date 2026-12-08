@@ -13,6 +13,7 @@ use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, UsageType};
 use openh264::formats::{BgraSliceU8, YUVBuffer};
 
+use crate::adaptive::Health;
 use crate::capture::{self, CaptureHandle, EncodedPacket, Frame, GpuEncode, Source};
 use crate::net::{NetCommand, NetHandle};
 use crate::room::{DecodedFrame, Shared};
@@ -68,6 +69,17 @@ impl Quality {
 
     pub fn label(self) -> &'static str {
         self.spec().0
+    }
+
+    /// The next preset down the automatic ladder: first fewer pixels, then fewer frames.
+    pub(crate) fn lower(self) -> Option<Quality> {
+        match self {
+            Quality::Motion1080 => Some(Quality::Motion720),
+            Quality::Motion720 | Quality::Text1080 => Some(Quality::Text720),
+            Quality::Text720 | Quality::SaverMotion480 => Some(Quality::Saver480),
+            Quality::Saver480 | Quality::SaverMotion360 => Some(Quality::Saver360),
+            Quality::Saver360 => None,
+        }
     }
 
     pub(crate) fn max_size(self) -> (u32, u32) {
@@ -290,10 +302,23 @@ fn publish(
     stats.record(packet.len(), prepare_time, encode_time);
     net.send(NetCommand::Video(packet.into()));
     if let Some(window) = stats.take_if_due(width, height) {
+        adapt_quality(&window, shared);
         shared.update(|view| {
             view.send_stats = SendStats { hardware, ..window };
             view.status.clear();
         });
+    }
+}
+
+/// Once per stats window: lets the adapter lower or raise the quality the encoders use.
+fn adapt_quality(window: &SendStats, shared: &Shared) {
+    let mut quality = shared.quality.lock().unwrap();
+    let health = Health {
+        encoder_struggling: window.struggling(*quality),
+        viewer_loss: *shared.viewer_loss.lock().unwrap(),
+    };
+    if let Some(adapted) = shared.adapter.lock().unwrap().tick(&health) {
+        *quality = adapted;
     }
 }
 
