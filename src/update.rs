@@ -1,6 +1,6 @@
 //! Checks GitHub for a newer release. Copies installed with the Windows installer can update
 //! themselves; everything else gets a link to the release page.
-//! The same answer's Date header tells whether this computer's clock is wrong.
+//! The same answer's Date header tells how far off this computer's clock is, to stamp relay events.
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -12,8 +12,6 @@ use eframe::egui;
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/wellrcosta/peer-share/releases/latest";
 const INSTALLER_ASSET: &str = "peer-share-setup-windows-x86_64.exe";
 const USER_AGENT: &str = "peer-share-updater";
-/// Relays drop room messages from clocks off by more than about a minute, so others never see us.
-const CLOCK_TOLERANCE_SECS: i64 = 30;
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// Seconds this computer's clock is ahead of GitHub's (negative = behind), once known.
@@ -88,27 +86,6 @@ fn record_clock_offset(server_date: &str) {
 pub fn corrected_unix_now() -> u64 {
     let local = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64);
     (local - CLOCK_OFFSET.get().copied().unwrap_or(0)).max(0) as u64
-}
-
-/// A warning when this computer's clock is too far off for rooms to work.
-pub fn clock_warning() -> Option<String> {
-    let offset = *CLOCK_OFFSET.get()?;
-    if offset.abs() <= CLOCK_TOLERANCE_SECS {
-        return None;
-    }
-    let direction = if offset > 0 { "ahead" } else { "behind" };
-    Some(format!(
-        "This computer's clock is {} {direction}. Turn on automatic time in the system settings, or others may not see you in rooms.",
-        human_duration(offset.unsigned_abs())
-    ))
-}
-
-fn human_duration(seconds: u64) -> String {
-    match seconds {
-        0..120 => format!("{seconds} seconds"),
-        120..7200 => format!("{} minutes", seconds / 60),
-        _ => format!("{} hours", seconds / 3600),
-    }
 }
 
 /// Unix seconds of an IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT"), what HTTP servers send.

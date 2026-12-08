@@ -128,9 +128,6 @@ impl App {
             };
             network_badge(ui, "IPv4", ipv4_color, &format!("IPv4: {}", network.ipv4_detail));
         }
-        if let Some(warning) = crate::update::clock_warning() {
-            theme::neutral_badge(ui, "Clock", Some(theme::WARN), 255).on_hover_text(warning);
-        }
         self.quality_picker(ui);
         update_notice(ui, &self.updates.clone());
     }
