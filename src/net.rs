@@ -142,8 +142,7 @@ async fn run(
                 Some(NetCommand::Video(packet)) => net.send_video(packet),
                 Some(NetCommand::Audio(packet)) => net.send_audio(packet),
                 Some(NetCommand::SetSharing(sharing)) => {
-                    net.sharing = sharing;
-                    net.announce();
+                    net.set_sharing(sharing);
                 }
                 Some(NetCommand::Leave) | None => break,
             },
@@ -249,6 +248,8 @@ struct Peer {
     awaiting_keyframe: bool,
     /// Share of our video packets this viewer reports lost, 0.0..=1.0.
     video_loss: Option<f32>,
+    last_video_report: Option<str0m::rtp::SeqNo>,
+    receiving_video: bool,
 }
 
 impl Peer {
@@ -264,6 +265,8 @@ impl Peer {
             last_keyframe_request: None,
             awaiting_keyframe: false,
             video_loss: None,
+            last_video_report: None,
+            receiving_video: false,
         }
     }
 }
@@ -415,7 +418,7 @@ impl Net<'_> {
 
     fn remove_peer(&mut self, id: &PeerId) {
         self.peers.remove(id);
-        self.report_viewer_loss();
+        self.report_viewers();
         self.shared.update(|view| view.peers.remove(id));
         let _ = self.video_out.send(ReceiverMsg::Gone(id.clone()));
         let _ = self.audio_out.send(AudioMsg::Gone(id.clone()));
@@ -508,22 +511,42 @@ impl Net<'_> {
                 self.update_link(id, |link| link.jitter_ms = Some(stats.jitter as f32 / VIDEO_CLOCK_KHZ));
             }
             Event::MediaEgressStats(stats) if Some(stats.mid) == peer.video_mid => {
-                peer.video_loss = stats.loss.or(peer.video_loss);
-                self.report_viewer_loss();
+                if let Some(remote) = stats.remote {
+                    let sequence = remote.maximum_sequence_number;
+                    if peer.last_video_report.is_none_or(|previous| sequence > previous) {
+                        peer.last_video_report = Some(sequence);
+                        peer.receiving_video = self.sharing;
+                    }
+                }
+                if self.sharing {
+                    peer.video_loss = stats.loss.or(peer.video_loss);
+                    self.report_viewers();
+                }
             }
             _ => {}
         }
     }
 
-    /// The worst loss among connected viewers drives the automatic share quality.
-    fn report_viewer_loss(&self) {
-        let worst = self
-            .peers
-            .values()
-            .filter(|peer| peer.connected)
-            .filter_map(|peer| peer.video_loss)
-            .fold(0.0, f32::max);
+    fn set_sharing(&mut self, sharing: bool) {
+        self.sharing = sharing;
+        for peer in self.peers.values_mut() {
+            peer.receiving_video = false;
+            peer.video_loss = None;
+        }
+        self.report_viewers();
+        self.announce();
+    }
+
+    /// Receiver reports confirm video arrived. The worst reported loss drives automatic quality.
+    fn report_viewers(&self) {
+        let mut count = 0;
+        let mut worst = 0.0_f32;
+        for peer in self.peers.values().filter(|peer| peer.connected && peer.receiving_video) {
+            count += 1;
+            worst = worst.max(peer.video_loss.unwrap_or_default());
+        }
         *self.shared.viewer_loss.lock().unwrap() = worst;
+        self.shared.update(|view| view.receiving_peers = count);
     }
 
     fn drop_closed_peers(&mut self) {
@@ -547,7 +570,7 @@ impl Net<'_> {
             let _ = self.video_out.send(ReceiverMsg::Gone(id));
         }
         if any_closed {
-            self.report_viewer_loss();
+            self.report_viewers();
         }
     }
 

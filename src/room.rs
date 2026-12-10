@@ -75,6 +75,7 @@ pub struct RoomView {
     pub peers: BTreeMap<PeerId, PeerView>,
     pub sharing: bool,
     pub send_stats: SendStats,
+    pub receiving_peers: usize,
     /// Small copy of what we are sending, while the preview is on.
     pub self_preview: Option<DecodedFrame>,
 }
@@ -311,6 +312,9 @@ mod tests {
             }
         };
         assert_eq!((received.width, received.height), (width, height));
+        wait_for("alice to confirm one viewer", Duration::from_secs(10), || {
+            alice.shared.view.lock().unwrap().receiving_peers == 1
+        });
 
         // Sound: a second of stereo tone through the real encoder thread reaches bob's mixer.
         let alice_id = bob.shared.view.lock().unwrap().peers.iter().find(|(_, p)| p.nick == "alice").map(|(id, _)| id.clone()).unwrap();
@@ -321,6 +325,11 @@ mod tests {
         // Video goes peer to peer and can beat the relayed "sharing" announcement.
         wait_for("bob to see alice sharing", Duration::from_secs(10), || {
             bob.shared.view.lock().unwrap().peers.values().any(|p| p.nick == "alice" && p.sharing)
+        });
+
+        alice.net.send(NetCommand::SetSharing(false));
+        wait_for("alice to clear the viewer count", Duration::from_secs(10), || {
+            alice.shared.view.lock().unwrap().receiving_peers == 0
         });
 
         drop(alice);

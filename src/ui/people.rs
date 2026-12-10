@@ -52,10 +52,13 @@ impl App {
             egui::Frame::new().inner_margin(Margin::same(8)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for person in &people {
-                    let focusable = streams.contains(&person.stream);
+                    let focusable = match &person.stream {
+                        Stream::Local => streams.contains(&Stream::Local),
+                        Stream::Peer(id) => person.live && self.textures.contains_key(id),
+                    };
                     let selected = focusable && self.focused.as_ref() == Some(&person.stream);
                     if self.person_row(ui, person, selected, focusable).clicked() && focusable {
-                        self.focused = Some(person.stream.clone());
+                        self.watch_stream(&person.stream);
                     }
                 }
             });
@@ -113,6 +116,12 @@ impl App {
             return;
         }
         if let (Stream::Peer(id), true, Some(room)) = (&person.stream, person.live, &self.room) {
+            if room.mixer.stream_hidden(id) {
+                if theme::button(ui, "Watch", &theme::SECONDARY, 22.0).clicked() {
+                    self.watch_stream(&person.stream);
+                }
+                return;
+            }
             mute_toggle(ui, &room.mixer, id);
         }
         if person.live {

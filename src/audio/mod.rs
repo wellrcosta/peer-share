@@ -8,7 +8,7 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 pub use codec::{AudioMsg, start_decoder, start_encoder};
@@ -63,6 +63,7 @@ pub struct Mixer {
 struct MixerState {
     tracks: HashMap<PeerId, TrackBuffer>,
     settings: HashMap<PeerId, PeerAudio>,
+    hidden_streams: HashSet<PeerId>,
 }
 
 impl Mixer {
@@ -95,15 +96,28 @@ impl Mixer {
         self.state.lock().unwrap().settings.insert(peer.clone(), settings);
     }
 
+    pub fn stream_hidden(&self, peer: &PeerId) -> bool {
+        self.state.lock().unwrap().hidden_streams.contains(peer)
+    }
+
+    pub fn set_stream_hidden(&self, peer: &PeerId, hidden: bool) {
+        let mut state = self.state.lock().unwrap();
+        if hidden {
+            state.hidden_streams.insert(peer.clone());
+        } else {
+            state.hidden_streams.remove(peer);
+        }
+    }
+
     /// Fills `out` (interleaved stereo) with the mix of every track ready to play.
     // ponytail: one lock per audio callback; per-track lock-free queues if it ever glitches.
     pub fn mix_into(&self, out: &mut [f32]) {
         out.fill(0.0);
         let mut guard = self.state.lock().unwrap();
-        let MixerState { tracks, settings } = &mut *guard;
+        let MixerState { tracks, settings, hidden_streams } = &mut *guard;
         for (peer, buffer) in tracks.iter_mut() {
             let settings = settings.get(peer).copied().unwrap_or_default();
-            let gain = if settings.muted { 0.0 } else { settings.volume };
+            let gain = if settings.muted || hidden_streams.contains(peer) { 0.0 } else { settings.volume };
             mix_track(buffer, gain, out);
         }
         for sample in out.iter_mut() {
@@ -133,6 +147,23 @@ fn mix_track(buffer: &mut TrackBuffer, gain: f32, out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_stream_silences_only_that_peer_and_preserves_volume() {
+        let mixer = Mixer::default();
+        let hidden = "hidden".to_owned();
+        let visible = "visible".to_owned();
+        mixer.set_settings(&hidden, PeerAudio { volume: 0.5, ..Default::default() });
+        mixer.set_stream_hidden(&hidden, true);
+        let mut out = [0.0; 2];
+        mixer.push(&hidden, &vec![0.5; 2 * PREBUFFER_FRAMES]);
+        mixer.push(&visible, &vec![0.125; 2 * PREBUFFER_FRAMES]);
+        mixer.mix_into(&mut out);
+        assert_eq!(out, [0.125; 2]);
+        mixer.set_stream_hidden(&hidden, false);
+        mixer.mix_into(&mut out);
+        assert_eq!(out, [0.375; 2]);
+    }
 
     #[test]
     fn mixer_prebuffers_mutes_and_caps_latency() {

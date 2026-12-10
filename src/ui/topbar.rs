@@ -28,7 +28,7 @@ impl App {
     fn room_identity(&mut self, ui: &mut egui::Ui) {
         let Some(room) = &self.room else { return };
         let (name, password) = (room.name.clone(), room.password.clone());
-        ui.allocate_ui_with_layout(egui::vec2(156.0, theme::CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(120.0, theme::CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             if !password.is_empty() {
                 ui.label(RichText::new(icon::LOCK_SIMPLE).size(13.0).color(theme::WARN))
@@ -37,11 +37,16 @@ impl App {
             let text = theme::mono(format!("# {name}"), 12.0).color(theme::TEXT);
             ui.add(egui::Label::new(text).truncate()).on_hover_text(&name);
         });
-        let copy = theme::button(ui, theme::with_icon(icon::COPY, "Copy invite"), &theme::SECONDARY, theme::CONTROL_HEIGHT)
-            .on_hover_text("Copy the room name and password");
+        let (label, hint, confirmation) = if password.is_empty() {
+            ("Copy invite", "Copy an invite to this open room", "Open-room invite copied")
+        } else {
+            ("Copy invite + password", "Anyone with this invite can join the room. Share it only with your guests.", "Invite copied with password")
+        };
+        let copy = theme::button(ui, theme::with_icon(icon::COPY, label), &theme::SECONDARY, theme::CONTROL_HEIGHT)
+            .on_hover_text(hint);
         if copy.clicked() {
             ui.ctx().copy_text(super::join::format_invite(&name, &password));
-            self.show_toast("Invite copied to clipboard");
+            self.show_toast(confirmation);
         }
     }
 
@@ -53,7 +58,7 @@ impl App {
             .corner_radius(CornerRadius::same(theme::RADIUS))
             .inner_margin(Margin::same(2))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 12.0;
                 let clicked = if sharing {
                     stop_button(ui)
                 } else {

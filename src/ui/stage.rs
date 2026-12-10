@@ -9,6 +9,7 @@ use crate::room::{LinkStats, ReceiveStats};
 const TILE_GAP: f32 = 8.0;
 const CARD_HEADER: f32 = 40.0;
 const CARD_FOOTER: f32 = 34.0;
+const LOCAL_FOOTER: f32 = 52.0;
 
 impl App {
     pub(super) fn stage(&mut self, ui: &mut egui::Ui) {
@@ -41,10 +42,14 @@ impl App {
             ui.painter().circle(circle.center(), 23.5, theme::CONTROL, Stroke::new(1.0, theme::BORDER));
             ui.painter().text(circle.center(), egui::Align2::CENTER_CENTER, icon::MONITOR, egui::FontId::proportional(22.0), theme::TEXT_MUTED);
             ui.add_space(8.0);
-            ui.label(theme::strong("Nobody is sharing yet.", 13.5).color(theme::TEXT));
+            let (title, detail) = if self.textures.is_empty() {
+                ("Nobody is sharing yet.", "Waiting for a stream in this room…")
+            } else {
+                ("No streams open.", "Select Watch next to a live participant to reopen their stream.")
+            };
+            ui.label(theme::strong(title, 13.5).color(theme::TEXT));
             ui.add_space(2.0);
-            let opacity = theme::pulse(ui);
-            theme::pill(ui, "Waiting for a stream in this room…", egui::FontId::proportional(11.0), theme::WARN, Some(opacity));
+            ui.label(RichText::new(detail).size(11.0).color(theme::TEXT_MUTED));
             ui.add_space(14.0);
             let action = if cfg!(windows) {
                 "Choose what to share"
@@ -75,6 +80,17 @@ impl App {
                 .interact(rect, egui::Id::unique(("tile", stream)), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             self.tile(ui, rect, stream, response.hovered());
+            if let Stream::Peer(id) = stream {
+                let controls = rect.shrink(8.0);
+                let closed = ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(controls).layout(Layout::right_to_left(Align::Min)),
+                    |ui| theme::icon_button(ui, icon::X, "Close stream").clicked(),
+                ).inner;
+                if closed {
+                    self.close_stream(ui.ctx(), id);
+                    continue;
+                }
+            }
             if response.clicked() {
                 self.focused = Some(stream.clone());
             }
@@ -123,7 +139,8 @@ impl App {
         ui.painter().rect_filled(rect, CornerRadius::same(radius), theme::VIDEO_BG);
 
         let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), CARD_HEADER));
-        let footer = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - CARD_FOOTER), rect.right_bottom());
+        let footer_height = if local { LOCAL_FOOTER } else { CARD_FOOTER };
+        let footer = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - footer_height), rect.right_bottom());
         let body = Rect::from_min_max(header.left_bottom(), footer.right_top());
         let painter = ui.painter();
         painter.rect_filled(header, CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 }, theme::SURFACE.gamma_multiply(0.95));
@@ -136,7 +153,10 @@ impl App {
             Stream::Local => {
                 ui.scope_builder(bar(header), |ui| self.local_header(ui, can_go_back));
                 self.local_body(ui, body);
-                ui.scope_builder(bar(footer), |ui| self.local_footer(ui));
+                let metrics = egui::UiBuilder::new()
+                    .max_rect(footer.shrink2(egui::vec2(12.0, 5.0)))
+                    .layout(Layout::top_down(Align::Min));
+                ui.scope_builder(metrics, |ui| self.local_footer(ui));
             }
             Stream::Peer(id) => {
                 let (link, receive) = self.peer_stats(id);
@@ -150,13 +170,19 @@ impl App {
 
     fn local_header(&mut self, ui: &mut egui::Ui, can_go_back: bool) {
         let opacity = theme::pulse(ui);
-        let stats = self.send_stats();
-        let (status, color) = if stats.width > 0 {
-            ("LIVE • YOU ARE SHARING", theme::DANGER)
-        } else {
-            ("STARTING SHARE…", theme::WARN)
+        let (stats, viewers) = self.room.as_ref().map(|room| {
+            let view = room.shared.view.lock().unwrap();
+            (view.send_stats.clone(), view.receiving_peers)
+        }).unwrap_or_default();
+        let status = match (stats.width > 0, viewers) {
+            (false, _) => "Starting share…".to_owned(),
+            (true, 0) => "Live · No viewers".to_owned(),
+            (true, 1) => "Live · 1 viewer".to_owned(),
+            (true, count) => format!("Live · {count} viewers"),
         };
-        theme::pill(ui, status, egui::FontId::monospace(11.0), color, Some(opacity));
+        let color = if stats.width > 0 { theme::DANGER } else { theme::WARN };
+        theme::pill(ui, &status, egui::FontId::monospace(11.0), color, Some(opacity))
+            .on_hover_text("Viewers are peers that confirmed receiving your video.");
         let detail = self.room.as_ref().and_then(|room| room.share_label.clone()).unwrap_or_else(|| {
             if stats.width > 0 { format!("{}×{}", stats.width, stats.height) } else { String::new() }
         });
@@ -215,42 +241,46 @@ impl App {
     fn local_footer(&self, ui: &mut egui::Ui) {
         let stats = self.send_stats();
         let (quality, lowered) = self.quality_in_use();
+        let processing_ms = stats.prepare_ms + stats.encode_ms;
+        let frame_budget_ms = 1000.0 / quality.fps() as f32;
         let (health, color) = if stats.fps <= 0.0 {
             ("Waiting for frames", theme::WARN)
-        } else if stats.struggling(quality) {
-            ("PC can't keep up · try a lower quality", theme::DANGER)
+        } else if processing_ms > frame_budget_ms {
+            ("Over frame budget", theme::DANGER)
+        } else if processing_ms > frame_budget_ms * 0.75 {
+            ("Near frame budget", theme::WARN)
         } else {
             ("Encoder healthy", theme::OK)
         };
-        ui.spacing_mut().item_spacing.x = 8.0;
-        theme::dot(ui, color, 3.0);
-        ui.label(theme::mono(health, 11.0).color(color));
-        ui.label(theme::mono("|", 11.0).color(theme::TEXT_FAINT));
-        match lowered {
-            Some(reason) => {
+
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal(|ui| {
+            theme::dot(ui, color, 3.0);
+            ui.label(theme::mono(health, 11.0).color(color));
+            if let Some(reason) = lowered {
                 let text = format!("{} · lowered ({})", quality.label(), reason.label());
                 let hint = format!("Automatically lowered from {} for everyone watching; it goes back up once things stay stable.", self.quality.label());
                 ui.label(theme::mono(&text, 11.0).color(theme::WARN)).on_hover_text(hint);
-            }
-            None => {
+            } else {
                 ui.label(theme::mono(quality.label(), 11.0).color(theme::TEXT_SOFT));
             }
-        }
-        if stats.fps > 0.0 {
-            let encoder = if stats.hardware { "GPU encoder" } else { "CPU encoder" };
-            ui.label(theme::mono("|", 11.0).color(theme::TEXT_FAINT));
-            ui.label(theme::mono(encoder, 11.0).color(theme::TEXT_SOFT));
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if stats.fps <= 0.0 {
-                return;
+            if stats.fps > 0.0 {
+                let encoder = if stats.hardware { "GPU encoder" } else { "CPU encoder" };
+                ui.label(theme::mono(encoder, 11.0).color(theme::TEXT_SOFT));
             }
-            footer_value(ui, "Encode", &format!("{:.1} ms", stats.prepare_ms + stats.encode_ms));
-            ui.label(theme::mono("|", 11.0).color(theme::TEXT_FAINT));
-            footer_value(ui, "Bitrate", &format_bitrate(stats.kbps));
-            ui.label(theme::mono("|", 11.0).color(theme::TEXT_FAINT));
-            footer_value(ui, "Sent", &format!("{}×{} · {:.0} fps", stats.width, stats.height, stats.fps));
         });
+
+        if stats.fps > 0.0 {
+            ui.horizontal(|ui| {
+                let sent = format!("Sent: {}×{} · {:.0} fps", stats.width, stats.height, stats.fps);
+                ui.label(theme::mono(sent, 11.0).color(theme::TEXT_SOFT));
+                let bitrate = format!("Bitrate: {}", format_bitrate(stats.kbps));
+                ui.label(theme::mono(bitrate, 11.0).color(theme::TEXT_SOFT));
+                let encode = format!("Encode: {processing_ms:.1} ms");
+                ui.label(theme::mono(encode, 11.0).color(color))
+                    .on_hover_text(format!("Preparation and encoding per frame. Budget: {frame_budget_ms:.1} ms."));
+            });
+        }
     }
 
     fn peer_header(&mut self, ui: &mut egui::Ui, stream: &Stream, receive: ReceiveStats, can_go_back: bool) {
@@ -263,6 +293,11 @@ impl App {
             theme::neutral_badge(ui, &spec, None, 4);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let close = theme::button(ui, theme::with_icon(icon::X, "Close stream"), &theme::SECONDARY, theme::CONTROL_HEIGHT);
+            if close.on_hover_text("Stop watching and stay in the room").clicked() {
+                self.close_stream(ui.ctx(), id);
+                return;
+            }
             self.theater_button(ui);
             if can_go_back {
                 self.grid_button(ui);
@@ -430,15 +465,6 @@ fn volume_slider(ui: &mut egui::Ui, volume: &mut f32) {
             .trailing_fill(true)
             .handle_shape(egui::style::HandleShape::Circle);
         ui.add(slider).on_hover_text("Volume (up to 200%)");
-    });
-}
-
-/// "Name: value", laid out right to left like the rest of the footer's right side.
-fn footer_value(ui: &mut egui::Ui, name: &str, value: &str) {
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(theme::mono(value, 11.0).color(theme::TEXT));
-        ui.label(theme::mono(format!("{name}:"), 11.0).color(theme::TEXT_MUTED));
     });
 }
 

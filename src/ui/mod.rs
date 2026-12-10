@@ -216,10 +216,27 @@ impl App {
     fn streams(&self) -> Vec<Stream> {
         let Some(room) = &self.room else { return Vec::new() };
         let sharing = room.shared.view.lock().unwrap().sharing;
-        let mut peers: Vec<&PeerId> = self.textures.keys().collect();
+        let mut peers: Vec<&PeerId> = self.textures.keys().filter(|id| !room.mixer.stream_hidden(id)).collect();
         peers.sort();
         let local = sharing.then_some(Stream::Local);
         local.into_iter().chain(peers.into_iter().cloned().map(Stream::Peer)).collect()
+    }
+
+    fn close_stream(&mut self, ctx: &egui::Context, peer: &PeerId) {
+        if let Some(room) = &self.room {
+            room.mixer.set_stream_hidden(peer, true);
+        }
+        self.focused = None;
+        if self.theater {
+            self.set_theater(Some(ctx), false);
+        }
+    }
+
+    fn watch_stream(&mut self, stream: &Stream) {
+        if let (Stream::Peer(peer), Some(room)) = (stream, &self.room) {
+            room.mixer.set_stream_hidden(peer, false);
+        }
+        self.focused = Some(stream.clone());
     }
 
     /// Moves newly decoded frames into GPU textures and drops textures of peers no longer sharing.
