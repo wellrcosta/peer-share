@@ -93,17 +93,35 @@ impl App {
     }
 
     fn join_form(&mut self, ui: &mut egui::Ui) {
+        let room_id = ui.make_persistent_id("room_input");
+        if ui.memory(|memory| memory.has_focus(room_id)) {
+            ui.input_mut(|input| {
+                input.events.retain(|event| {
+                    if let egui::Event::Paste(text) = event
+                        && let Some((room, password)) = parse_invite(text)
+                    {
+                        self.room_name = room;
+                        self.password = password;
+                        self.show_password = false;
+                        self.save_room = false;
+                        return false;
+                    }
+                    true
+                });
+            });
+        }
         field_label(ui, "Nickname", None);
         let nick_field = Field { icon: Some(icon::USER), ..Field::default() };
         let nick = text_field(ui, &mut self.nick, "Your nickname", 24, &nick_field);
 
         ui.add_space(14.0);
-        field_label(ui, "Room", None);
+        field_label(ui, "Room", Some("(or paste an invite)"));
         let mut room = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let dice_width = FIELD_HEIGHT;
             let room_field = Field {
+                id: Some(room_id),
                 icon: Some("#"),
                 monospace: true,
                 reserve_right: dice_width + 6.0,
@@ -205,6 +223,7 @@ fn field_label(ui: &mut egui::Ui, label: &str, note: Option<&str>) {
 /// How a text field looks beyond its text.
 #[derive(Default)]
 struct Field<'a> {
+    id: Option<egui::Id>,
     /// Drawn inside the left edge: an icon, or "#" for the room.
     icon: Option<&'a str>,
     monospace: bool,
@@ -229,6 +248,9 @@ fn text_field(ui: &mut egui::Ui, text: &mut String, hint: &str, max_chars: usize
         .desired_width(width);
     if field.monospace {
         edit = edit.font(egui::TextStyle::Monospace);
+    }
+    if let Some(id) = field.id {
+        edit = edit.id(id);
     }
     let response = ui.add(edit);
     if let Some(icon) = field.icon {
@@ -288,5 +310,63 @@ fn saved_room_row(ui: &mut egui::Ui, room: &super::SavedRoom) -> Option<RowActio
         Some(RowAction::Join)
     } else {
         None
+    }
+}
+
+const INVITE_PREFIX: &str = "PeerShare | Room: ";
+const PASSWORD_SEPARATOR: &str = " | Password: ";
+const STRUCTURED_INVITE_PREFIX: &str = "PeerShare invite: ";
+
+pub(super) fn format_invite(room: &str, password: &str) -> String {
+    if room.contains(PASSWORD_SEPARATOR) || password.ends_with(char::is_whitespace) {
+        let fields = serde_json::json!({ "room": room, "password": password });
+        return format!("{STRUCTURED_INVITE_PREFIX}{fields}");
+    }
+    if password.is_empty() {
+        format!("{INVITE_PREFIX}{room} (open)")
+    } else {
+        format!("{INVITE_PREFIX}{room}{PASSWORD_SEPARATOR}{password}")
+    }
+}
+
+fn parse_invite(text: &str) -> Option<(String, String)> {
+    let text = text.trim_end_matches(['\r', '\n']);
+    let (room, password) = if let Some(fields) = text.strip_prefix(STRUCTURED_INVITE_PREFIX) {
+        let fields: serde_json::Value = serde_json::from_str(fields).ok()?;
+        (fields.get("room")?.as_str()?.to_owned(), fields.get("password")?.as_str()?.to_owned())
+    } else {
+        let fields = text.strip_prefix(INVITE_PREFIX)?;
+        if let Some((room, password)) = fields.split_once(PASSWORD_SEPARATOR) {
+            (room.to_owned(), password.to_owned())
+        } else {
+            (fields.strip_suffix(" (open)")?.to_owned(), String::new())
+        }
+    };
+
+    if room.trim().is_empty() || room.chars().count() > 64 || password.chars().count() > 128
+        || room.contains(['\r', '\n']) || password.contains(['\r', '\n'])
+    {
+        return None;
+    }
+    Some((room, password))
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::*;
+
+    #[test]
+    fn copied_invites_round_trip() {
+        for (room, password) in [
+            ("movie-night", ""),
+            ("movie-night (open)", ""),
+            ("movie-night", "secret (open)"),
+            ("movie-night | Password: room-name", ""),
+            ("movie-night", "password with trailing space "),
+        ] {
+            assert_eq!(parse_invite(&format_invite(room, password)), Some((room.into(), password.into())));
+        }
+        assert_eq!(parse_invite("movie-night"), None);
+        assert_eq!(parse_invite("PeerShare | Room: movie-night | Password: secret"), Some(("movie-night".into(), "secret".into())));
     }
 }

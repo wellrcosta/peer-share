@@ -15,63 +15,32 @@ impl App {
             let view = room.shared.view.lock().unwrap();
             (view.sharing, view.network)
         };
-        let bar = ui.max_rect();
-        let mut left_end = bar.left();
         ui.horizontal_centered(|ui| {
+            self.share_controls(ui, sharing);
+            theme::divider(ui);
             self.room_identity(ui);
-            left_end = ui.min_rect().right();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.room_actions(ui, network);
+            });
         });
-
-        let mut right_start = bar.right();
-        ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)), |ui| {
-            self.room_actions(ui, network);
-            right_start = ui.min_rect().left();
-        });
-
-        // Share controls sit midway between the two sides, using their width from last frame.
-        let width_id = egui::Id::unique("share_controls_width");
-        let width: f32 = ui.data(|data| data.get_temp(width_id)).unwrap_or(220.0);
-        let center_x = (left_end + right_start) / 2.0;
-        let rect = egui::Rect::from_center_size(egui::pos2(center_x, bar.center().y), egui::vec2(width, bar.height()));
-        if rect.left() > left_end && rect.right() < right_start {
-            let used = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| {
-                    self.share_controls(ui, sharing);
-                })
-                .response
-                .rect;
-            ui.data_mut(|data| data.insert_temp(width_id, used.width()));
-        }
     }
 
-    /// "# room 🔒" chip and the invite button.
     fn room_identity(&mut self, ui: &mut egui::Ui) {
         let Some(room) = &self.room else { return };
         let (name, password) = (room.name.clone(), room.password.clone());
-        theme::fixed_row(ui, theme::CONTROL_HEIGHT, |ui| egui::Frame::new()
-            .fill(theme::CONTROL)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(CornerRadius::same(theme::RADIUS))
-            .inner_margin(Margin::symmetric(10, 4))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(theme::mono("#", 12.0).color(theme::TEXT_MUTED));
-                let text = theme::mono(&name, 12.0).color(theme::TEXT);
-                ui.add(egui::Label::new(text).truncate()).on_hover_text(&name);
-                if !password.is_empty() {
-                    ui.label(RichText::new(icon::LOCK_SIMPLE).size(13.0).color(theme::WARN))
-                        .on_hover_text("Password protected room");
-                }
-            }));
+        ui.allocate_ui_with_layout(egui::vec2(156.0, theme::CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if !password.is_empty() {
+                ui.label(RichText::new(icon::LOCK_SIMPLE).size(13.0).color(theme::WARN))
+                    .on_hover_text("Password protected room");
+            }
+            let text = theme::mono(format!("# {name}"), 12.0).color(theme::TEXT);
+            ui.add(egui::Label::new(text).truncate()).on_hover_text(&name);
+        });
         let copy = theme::button(ui, theme::with_icon(icon::COPY, "Copy invite"), &theme::SECONDARY, theme::CONTROL_HEIGHT)
             .on_hover_text("Copy the room name and password");
         if copy.clicked() {
-            let invite = if password.is_empty() {
-                format!("PeerShare | Room: {name} (open)")
-            } else {
-                format!("PeerShare | Room: {name} | Password: {password}")
-            };
-            ui.ctx().copy_text(invite);
+            ui.ctx().copy_text(super::join::format_invite(&name, &password));
             self.show_toast("Invite copied to clipboard");
         }
     }
@@ -86,11 +55,9 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let clicked = if sharing {
-                    let opacity = theme::pulse(ui);
-                    let text = RichText::new("●  Stop sharing").color(theme::DANGER.gamma_multiply(opacity.max(0.8)));
-                    theme::button(ui, text, &theme::danger_soft(), 26.0).clicked()
+                    stop_button(ui)
                 } else {
-                    theme::button(ui, theme::with_icon(icon::MONITOR, "Share screen"), &theme::PRIMARY, 26.0).clicked()
+                    theme::button(ui, theme::with_icon(icon::MONITOR, "Choose what to share"), &theme::PRIMARY, 26.0).clicked()
                 };
                 if clicked {
                     if sharing {
@@ -103,14 +70,15 @@ impl App {
                 }
                 let Some(room) = &mut self.room else { return };
                 let mut share_audio = room.share_audio();
-                if theme::checkbox(ui, &mut share_audio, "Share audio").on_hover_text(audio_hint()).changed() {
+                let label = if cfg!(windows) { "Share audio" } else { "Share all app audio" };
+                if theme::checkbox(ui, &mut share_audio, label).on_hover_text(audio_hint()).changed() {
                     room.set_share_audio(share_audio);
                 }
                 ui.add_space(4.0);
             }));
     }
 
-    /// Right side, laid out right to left: leave, divider, network badges, quality, update.
+    /// Right side, laid out right to left: leave, divider, network diagnostics, quality, update.
     fn room_actions(&mut self, ui: &mut egui::Ui, network: Option<NetworkStatus>) {
         let leave = theme::button(ui, theme::with_icon(icon::SIGN_OUT, "Leave"), &theme::danger_ghost(), theme::CONTROL_HEIGHT);
         if leave.clicked() {
@@ -119,17 +87,28 @@ impl App {
         }
         theme::divider(ui);
         if let Some(network) = network {
-            let (ipv6_color, ipv6_detail) = if network.ipv6 { (theme::OK, "yes (direct, no NAT)") } else { (theme::TEXT_FAINT, "not available") };
-            network_badge(ui, "IPv6", ipv6_color, &format!("IPv6: {ipv6_detail}"));
-            let ipv4_color = match network.ipv4 {
-                Reach::Good => theme::OK,
-                Reach::Limited => theme::WARN,
-                Reach::LanOnly => theme::DANGER,
-            };
-            network_badge(ui, "IPv4", ipv4_color, &format!("IPv4: {}", network.ipv4_detail));
+            ui.menu_button("Network", |ui| {
+                let (ipv6_color, ipv6_detail) = if network.ipv6 { (theme::OK, "yes (direct, no NAT)") } else { (theme::TEXT_FAINT, "not available") };
+                ui.horizontal(|ui| {
+                    network_badge(ui, "IPv6", ipv6_color, ipv6_detail);
+                    ui.label(ipv6_detail);
+                });
+                let ipv4_color = match network.ipv4 {
+                    Reach::Good => theme::OK,
+                    Reach::Limited => theme::WARN,
+                    Reach::LanOnly => theme::DANGER,
+                };
+                ui.horizontal(|ui| {
+                    network_badge(ui, "IPv4", ipv4_color, network.ipv4_detail);
+                    ui.label(network.ipv4_detail);
+                });
+            });
         }
         self.quality_picker(ui);
-        update_notice(ui, &self.updates.clone());
+        let has_update_notice = !matches!(*self.updates.lock().unwrap(), crate::update::UpdateState::UpToDate);
+        if has_update_notice {
+            ui.menu_button("Update", |ui| update_notice(ui, &self.updates));
+        }
     }
 
     fn quality_picker(&mut self, ui: &mut egui::Ui) {
@@ -154,10 +133,11 @@ impl App {
         }
     }
 
-    /// Modal list of screens and windows (Windows); picking one starts the share.
+    /// Confirm the screen or window and audio scope before starting a Windows share.
     pub(super) fn source_picker(&mut self, ctx: &egui::Context) {
         let Some(sources) = &self.picking else { return };
-        let mut picked = None;
+        let mut selected = self.selected_source;
+        let mut share_audio = self.picker_audio;
         let modal = egui::Modal::new(egui::Id::unique("source_picker"))
             .frame(
                 egui::Frame::new()
@@ -168,8 +148,7 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.set_width(420.0);
-                ui.label(theme::strong("Share your screen", 15.0).color(theme::TEXT));
-                ui.label(RichText::new(audio_hint()).size(11.5).color(theme::TEXT_MUTED));
+                ui.label(theme::strong("Choose what to share", 15.0).color(theme::TEXT));
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                     let screens = sources.iter().enumerate().filter(|(_, source)| source.process_id.is_none());
@@ -183,28 +162,52 @@ impl App {
                         }
                         ui.label(theme::strong(title, 10.5).color(theme::TEXT_FAINT));
                         for (index, source) in group {
-                            if source_row(ui, icon, &source.label).clicked() {
-                                picked = Some(index);
+                            let label = theme::with_icon(icon, &source.label);
+                            let row = egui::Button::selectable(selected == Some(index), label)
+                                .min_size(egui::vec2(ui.available_width(), 30.0))
+                                .truncate();
+                            if ui.add(row).on_hover_text(&source.label).clicked() {
+                                selected = Some(index);
                             }
                         }
                         ui.add_space(8.0);
                     }
                 });
                 ui.add_space(6.0);
+                if let Some(index) = selected {
+                    let source = &sources[index];
+                    let name = egui::Label::new(RichText::new(&source.label).strong()).truncate();
+                    ui.add(name).on_hover_text(&source.label);
+                    let scope = if source.process_id.is_some() { "Share this app's audio" } else { "Share all app audio" };
+                    theme::checkbox(ui, &mut share_audio, scope);
+                }
+                let mut confirmed = false;
+                let mut cancelled = false;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    theme::button(ui, "Cancel", &theme::SECONDARY, theme::CONTROL_HEIGHT).clicked()
-                })
-                .inner
+                    confirmed = ui.add_enabled_ui(selected.is_some(), |ui| {
+                        theme::button(ui, "Start sharing", &theme::PRIMARY, theme::CONTROL_HEIGHT).clicked()
+                    }).inner;
+                    cancelled = theme::button(ui, "Cancel", &theme::SECONDARY, theme::CONTROL_HEIGHT).clicked();
+                });
+                (confirmed, cancelled)
             });
-        if let Some(index) = picked {
-            let source = self.picking.take().expect("checked above").swap_remove(index);
+        self.selected_source = selected;
+        self.picker_audio = share_audio;
+        if let Some(index) = selected.filter(|_| modal.inner.0) {
+            let source = self.picking.take().expect("picker is open").swap_remove(index);
             if let Some(room) = &mut self.room {
+                room.set_share_audio(share_audio);
                 room.start_share(Some(source));
             }
-        } else if modal.inner || modal.should_close() {
+        } else if modal.inner.1 || modal.should_close() {
             self.picking = None;
         }
     }
+}
+
+pub(super) fn stop_button(ui: &mut egui::Ui) -> bool {
+    let text = RichText::new("●  Stop sharing").color(theme::DANGER);
+    theme::button(ui, text, &theme::danger_soft(), 26.0).clicked()
 }
 
 fn audio_hint() -> &'static str {
@@ -217,19 +220,4 @@ fn audio_hint() -> &'static str {
 
 fn network_badge(ui: &mut egui::Ui, label: &str, color: egui::Color32, tooltip: &str) {
     theme::neutral_badge(ui, label, Some(color), 255).on_hover_text(tooltip);
-}
-
-/// One pickable screen or window: icon and title, highlighted on hover.
-fn source_row(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
-    if response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS), theme::CONTROL_HOVER);
-    }
-    let painter = ui.painter();
-    let icon_pos = egui::pos2(rect.left() + 18.0, rect.center().y);
-    painter.text(icon_pos, egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(16.0), theme::TEXT_MUTED);
-    let text_rect = egui::Rect::from_min_max(egui::pos2(rect.left() + 36.0, rect.top()), rect.right_bottom() - egui::vec2(8.0, 0.0));
-    let text = egui::Label::new(RichText::new(label).size(13.0).color(theme::TEXT)).truncate().selectable(false);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)), |ui| ui.add(text));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

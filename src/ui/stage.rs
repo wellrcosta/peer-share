@@ -46,7 +46,14 @@ impl App {
             let opacity = theme::pulse(ui);
             theme::pill(ui, "Waiting for a stream in this room…", egui::FontId::proportional(11.0), theme::WARN, Some(opacity));
             ui.add_space(14.0);
-            let label = theme::with_icon(icon::SCREENCAST, "Share my screen now");
+            let action = if cfg!(windows) {
+                "Choose what to share"
+            } else if self.room.as_ref().is_some_and(|room| room.share_audio()) {
+                "Choose screen (with all app audio)"
+            } else {
+                "Choose screen (video only)"
+            };
+            let label = theme::with_icon(icon::SCREENCAST, action);
             if theme::button(ui, label, &theme::PRIMARY, 30.0).clicked() {
                 self.start_sharing();
             }
@@ -143,9 +150,14 @@ impl App {
 
     fn local_header(&mut self, ui: &mut egui::Ui, can_go_back: bool) {
         let opacity = theme::pulse(ui);
-        theme::pill(ui, "LIVE • YOU ARE SHARING", egui::FontId::monospace(11.0), theme::DANGER, Some(opacity));
+        let stats = self.send_stats();
+        let (status, color) = if stats.width > 0 {
+            ("LIVE • YOU ARE SHARING", theme::DANGER)
+        } else {
+            ("STARTING SHARE…", theme::WARN)
+        };
+        theme::pill(ui, status, egui::FontId::monospace(11.0), color, Some(opacity));
         let detail = self.room.as_ref().and_then(|room| room.share_label.clone()).unwrap_or_else(|| {
-            let stats = self.send_stats();
             if stats.width > 0 { format!("{}×{}", stats.width, stats.height) } else { String::new() }
         });
         ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(theme::TEXT_MUTED)).truncate());

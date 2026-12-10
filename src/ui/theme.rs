@@ -23,7 +23,7 @@ pub const DANGER: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 pub const TEXT: Color32 = Color32::from_rgb(0xF1, 0xF5, 0xF9);
 pub const TEXT_SOFT: Color32 = Color32::from_rgb(0xCB, 0xD5, 0xE1);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x64, 0x74, 0x8B);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x86, 0x96, 0xAE);
 
 pub const RADIUS: u8 = 6;
 pub const CARD_RADIUS: u8 = 8;

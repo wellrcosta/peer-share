@@ -71,9 +71,9 @@ pub struct App {
     theater: bool,
     /// Screens and windows offered while the user picks what to share (Windows only).
     picking: Option<Vec<capture::Source>>,
+    selected_source: Option<usize>,
+    picker_audio: bool,
     toast: Option<(String, Instant)>,
-    /// Last room status shown as a toast, so each new one shows once.
-    last_status: String,
     updates: update::Updates,
     /// Shown once at startup when the previous run died.
     crash_notice: Option<String>,
@@ -108,7 +108,8 @@ impl App {
             theater: false,
             picking: None,
             toast: None,
-            last_status: String::new(),
+            selected_source: None,
+            picker_audio: false,
             updates: update::check_in_background(ctx.clone()),
             crash_notice,
         };
@@ -184,7 +185,7 @@ impl App {
 
     fn leave(&mut self) {
         self.room = None;
-        self.last_status.clear();
+        self.picking = None;
         self.textures.clear();
         self.preview_texture = None;
         self.focused = None;
@@ -195,7 +196,11 @@ impl App {
     fn start_sharing(&mut self) {
         let Some(room) = &mut self.room else { return };
         match capture::list_sources() {
-            Some(sources) => self.picking = Some(sources),
+            Some(sources) => {
+                self.selected_source = None;
+                self.picker_audio = room.share_audio();
+                self.picking = Some(sources);
+            }
             None => room.start_share(None),
         }
     }
@@ -268,16 +273,27 @@ impl App {
         }
     }
 
-    /// Room status messages (connecting, errors) appear as toasts when they change.
-    fn status_toast(&mut self) {
+    fn room_status(&mut self, ui: &mut egui::Ui) {
         let Some(room) = &self.room else { return };
         let status = room.shared.view.lock().unwrap().status.clone();
-        if status != self.last_status {
-            self.last_status = status.clone();
-            if !status.is_empty() {
-                self.show_toast(status);
-            }
+        if status.is_empty() {
+            return;
         }
+
+        egui::Panel::top("room_status")
+            .resizable(false)
+            .frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(egui::Margin::symmetric(12, 5)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let retry = status.starts_with("Network error:");
+                    if retry && theme::button(ui, "Retry connection", &theme::SECONDARY, theme::CONTROL_HEIGHT).clicked() {
+                        self.leave();
+                        self.join(ui.ctx());
+                    }
+                    ui.add(egui::Label::new(egui::RichText::new(&status).color(theme::TEXT_MUTED)).truncate())
+                        .on_hover_text(&status);
+                });
+            });
     }
 
     fn toast_overlay(&mut self, ctx: &egui::Context) {
@@ -331,7 +347,6 @@ impl eframe::App for App {
         }
         self.upload_frames(&ctx);
         self.handle_keys(&ctx);
-        self.status_toast();
         if let Some(room) = &mut self.room {
             room.sync_system_audio();
         }
@@ -341,11 +356,26 @@ impl eframe::App for App {
                 .resizable(false)
                 .frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(egui::Margin::symmetric(12, 0)))
                 .show(ui, |ui| self.topbar(ui));
+            self.room_status(ui);
             egui::Panel::right("people")
                 .exact_size(235.0)
                 .resizable(false)
                 .frame(egui::Frame::new().fill(theme::SURFACE))
                 .show(ui, |ui| self.people_panel(ui));
+        } else if let Some(room) = &mut self.room {
+            let sharing = room.shared.view.lock().unwrap().sharing;
+            if sharing {
+                egui::Panel::top("fullscreen_share")
+                    .exact_size(36.0)
+                    .resizable(false)
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            if topbar::stop_button(ui) {
+                                room.stop_share();
+                            }
+                        });
+                    });
+            }
         }
         let stage_margin = if self.theater { 0 } else { 16 };
         egui::CentralPanel::default()
