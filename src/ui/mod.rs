@@ -40,6 +40,32 @@ struct Settings {
     last_room: String,
     quality: Option<Quality>,
     rooms: Vec<SavedRoom>,
+    layout: StageLayout,
+    hide_own_stream: bool,
+}
+
+/// How the stage arranges several open streams.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
+pub enum StageLayout {
+    #[default]
+    Grid,
+    SideBySide,
+    Stacked,
+    /// One large stream with the others in a strip below.
+    Spotlight,
+}
+
+impl StageLayout {
+    pub const ALL: [Self; 4] = [Self::Grid, Self::SideBySide, Self::Stacked, Self::Spotlight];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grid => "Grid",
+            Self::SideBySide => "Side by side",
+            Self::Stacked => "Stacked",
+            Self::Spotlight => "Spotlight",
+        }
+    }
 }
 
 /// One video on the stage: our own share, or a peer's.
@@ -60,8 +86,13 @@ pub struct App {
     quality: Quality,
     room: Option<Room>,
     textures: HashMap<PeerId, egui::TextureHandle>,
-    /// Stream shown alone; None shows every stream in a grid.
+    /// Stream shown alone; None shows every stream in the chosen layout.
     focused: Option<Stream>,
+    layout: StageLayout,
+    /// The large stream in the Spotlight layout; None picks the first one.
+    spotlight: Option<Stream>,
+    /// Our own share is left off the stage (it keeps going out to the room).
+    hide_own_stream: bool,
     /// Render our own share on the stage (off saves GPU/CPU; the share keeps going).
     preview: bool,
     preview_texture: Option<egui::TextureHandle>,
@@ -102,6 +133,9 @@ impl App {
             room: None,
             textures: HashMap::new(),
             focused: None,
+            layout: settings.layout,
+            spotlight: None,
+            hide_own_stream: settings.hide_own_stream,
             preview: false,
             preview_texture: None,
             actual_size: false,
@@ -212,19 +246,33 @@ impl App {
         }
     }
 
+    fn sharing(&self) -> bool {
+        self.room.as_ref().is_some_and(|room| room.shared.view.lock().unwrap().sharing)
+    }
+
     /// Every stream that can be shown: ours first while sharing, then peers with video.
     fn streams(&self) -> Vec<Stream> {
         let Some(room) = &self.room else { return Vec::new() };
-        let sharing = room.shared.view.lock().unwrap().sharing;
         let mut peers: Vec<&PeerId> = self.textures.keys().filter(|id| !room.mixer.stream_hidden(id)).collect();
         peers.sort();
-        let local = sharing.then_some(Stream::Local);
+        let local = (self.sharing() && !self.hide_own_stream).then_some(Stream::Local);
         local.into_iter().chain(peers.into_iter().cloned().map(Stream::Peer)).collect()
     }
 
-    fn close_stream(&mut self, ctx: &egui::Context, peer: &PeerId) {
-        if let Some(room) = &self.room {
-            room.mixer.set_stream_hidden(peer, true);
+    /// The stream was taken off the stage with its close (or hide) button.
+    fn stream_hidden(&self, stream: &Stream) -> bool {
+        match (stream, &self.room) {
+            (Stream::Local, _) => self.hide_own_stream,
+            (Stream::Peer(id), Some(room)) => room.mixer.stream_hidden(id),
+            (Stream::Peer(_), None) => false,
+        }
+    }
+
+    fn close_stream(&mut self, ctx: &egui::Context, stream: &Stream) {
+        match (stream, &self.room) {
+            (Stream::Local, _) => self.hide_own_stream = true,
+            (Stream::Peer(id), Some(room)) => room.mixer.set_stream_hidden(id, true),
+            (Stream::Peer(_), None) => {}
         }
         self.focused = None;
         if self.theater {
@@ -233,8 +281,10 @@ impl App {
     }
 
     fn watch_stream(&mut self, stream: &Stream) {
-        if let (Stream::Peer(peer), Some(room)) = (stream, &self.room) {
-            room.mixer.set_stream_hidden(peer, false);
+        match (stream, &self.room) {
+            (Stream::Local, _) => self.hide_own_stream = false,
+            (Stream::Peer(id), Some(room)) => room.mixer.set_stream_hidden(id, false),
+            (Stream::Peer(_), None) => {}
         }
         self.focused = Some(stream.clone());
     }
@@ -350,6 +400,8 @@ impl eframe::App for App {
             last_room: self.room_name.trim().to_owned(),
             quality: Some(self.quality),
             rooms: self.saved_rooms.clone(),
+            layout: self.layout,
+            hide_own_stream: self.hide_own_stream,
         };
         eframe::set_value(storage, SETTINGS_KEY, &settings);
     }

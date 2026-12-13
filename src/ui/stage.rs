@@ -1,15 +1,20 @@
-//! The stage: an empty state, a grid of every stream, or one stream focused with its controls.
+//! The stage: an empty state, every open stream in the chosen layout, or one stream focused
+//! with its controls.
 
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, Rect, RichText, Stroke};
 
 use super::theme::{self, icon};
-use super::{App, Stream};
+use super::{App, StageLayout, Stream};
 use crate::room::{LinkStats, ReceiveStats};
 
 const TILE_GAP: f32 = 8.0;
 const CARD_HEADER: f32 = 40.0;
 const CARD_FOOTER: f32 = 34.0;
 const LOCAL_FOOTER: f32 = 52.0;
+/// Share of the stage height taken by the strip of small streams in the Spotlight layout.
+const SPOTLIGHT_STRIP: f32 = 0.22;
+/// The strip always has room for this many, so two or three small streams stay small.
+const SPOTLIGHT_MIN_SLOTS: usize = 4;
 
 impl App {
     pub(super) fn stage(&mut self, ui: &mut egui::Ui) {
@@ -25,7 +30,7 @@ impl App {
         match shown {
             Some(stream) => self.focused_card(ui, &stream, streams.len() > 1),
             None if streams.is_empty() => self.empty_state(ui),
-            None => self.grid(ui, &streams),
+            None => self.arranged(ui, &streams),
         }
     }
 
@@ -42,7 +47,10 @@ impl App {
             ui.painter().circle(circle.center(), 23.5, theme::CONTROL, Stroke::new(1.0, theme::BORDER));
             ui.painter().text(circle.center(), egui::Align2::CENTER_CENTER, icon::MONITOR, egui::FontId::proportional(22.0), theme::TEXT_MUTED);
             ui.add_space(8.0);
-            let (title, detail) = if self.textures.is_empty() {
+            let own_hidden = self.hide_own_stream && self.sharing();
+            let (title, detail) = if own_hidden {
+                ("Your stream is hidden here.", "It is still going out live to the room.")
+            } else if self.textures.is_empty() {
                 ("Nobody is sharing yet.", "Waiting for a stream in this room…")
             } else {
                 ("No streams open.", "Select Watch next to a live participant to reopen their stream.")
@@ -51,6 +59,12 @@ impl App {
             ui.add_space(2.0);
             ui.label(RichText::new(detail).size(11.0).color(theme::TEXT_MUTED));
             ui.add_space(14.0);
+            if own_hidden {
+                if theme::button(ui, theme::with_icon(icon::EYE, "Show my stream"), &theme::PRIMARY, 30.0).clicked() {
+                    self.watch_stream(&Stream::Local);
+                }
+                return;
+            }
             let action = if cfg!(windows) {
                 "Choose what to share"
             } else if self.room.as_ref().is_some_and(|room| room.share_audio()) {
@@ -65,33 +79,37 @@ impl App {
         });
     }
 
-    fn grid(&mut self, ui: &mut egui::Ui, streams: &[Stream]) {
-        let columns = (streams.len() as f32).sqrt().ceil() as usize;
-        let rows = streams.len().div_ceil(columns);
-        let area = ui.available_rect_before_wrap();
-        let tile_size = egui::vec2(
-            (area.width() - TILE_GAP * (columns - 1) as f32) / columns as f32,
-            (area.height() - TILE_GAP * (rows - 1) as f32) / rows as f32,
-        );
-        for (index, stream) in streams.iter().enumerate() {
-            let cell = egui::vec2((index % columns) as f32, (index / columns) as f32);
-            let rect = Rect::from_min_size(area.min + cell * (tile_size + egui::vec2(TILE_GAP, TILE_GAP)), tile_size);
+    /// Every open stream as a tile. A click focuses it; in Spotlight a small one becomes the large one.
+    fn arranged(&mut self, ui: &mut egui::Ui, streams: &[Stream]) {
+        let mut ordered = streams.to_vec();
+        let spotlit = self.spotlight.as_ref().and_then(|stream| ordered.iter().position(|other| other == stream));
+        if self.layout == StageLayout::Spotlight
+            && let Some(index) = spotlit
+        {
+            let large = ordered.remove(index);
+            ordered.insert(0, large);
+        }
+        let rects = tile_rects(self.layout, ui.available_rect_before_wrap(), ordered.len());
+        for (index, (stream, rect)) in ordered.iter().zip(rects).enumerate() {
             let response = ui
                 .interact(rect, egui::Id::unique(("tile", stream)), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             self.tile(ui, rect, stream, response.hovered());
-            if let Stream::Peer(id) = stream {
-                let controls = rect.shrink(8.0);
-                let closed = ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(controls).layout(Layout::right_to_left(Align::Min)),
-                    |ui| theme::icon_button(ui, icon::X, "Close stream").clicked(),
-                ).inner;
-                if closed {
-                    self.close_stream(ui.ctx(), id);
-                    continue;
-                }
+            let tip = if *stream == Stream::Local { "Hide your stream here (it stays live)" } else { "Close stream" };
+            let closed = ui.scope_builder(
+                egui::UiBuilder::new().max_rect(rect.shrink(8.0)).layout(Layout::right_to_left(Align::Min)),
+                |ui| theme::icon_button(ui, icon::X, tip).clicked(),
+            ).inner;
+            if closed {
+                self.close_stream(ui.ctx(), stream);
+                continue;
             }
-            if response.clicked() {
+            if !response.clicked() {
+                continue;
+            }
+            if self.layout == StageLayout::Spotlight && index > 0 {
+                self.spotlight = Some(stream.clone());
+            } else {
                 self.focused = Some(stream.clone());
             }
         }
@@ -188,6 +206,11 @@ impl App {
         });
         ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(theme::TEXT_MUTED)).truncate());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let hide = theme::button(ui, theme::with_icon(icon::X, "Hide"), &theme::SECONDARY, theme::CONTROL_HEIGHT);
+            if hide.on_hover_text("Take your stream off your stage; it keeps going out live").clicked() {
+                self.close_stream(ui.ctx(), &Stream::Local);
+                return;
+            }
             self.theater_button(ui);
             if can_go_back {
                 self.grid_button(ui);
@@ -254,6 +277,9 @@ impl App {
         };
 
         ui.spacing_mut().item_spacing.y = 4.0;
+        // Rows of text only: without this each row is CONTROL_HEIGHT tall and the second one
+        // spills out of the footer.
+        ui.spacing_mut().interact_size.y = 0.0;
         ui.horizontal(|ui| {
             theme::dot(ui, color, 3.0);
             ui.label(theme::mono(health, 11.0).color(color));
@@ -295,7 +321,7 @@ impl App {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let close = theme::button(ui, theme::with_icon(icon::X, "Close stream"), &theme::SECONDARY, theme::CONTROL_HEIGHT);
             if close.on_hover_text("Stop watching and stay in the room").clicked() {
-                self.close_stream(ui.ctx(), id);
+                self.close_stream(ui.ctx(), stream);
                 return;
             }
             self.theater_button(ui);
@@ -476,8 +502,82 @@ fn preview_placeholder(preview: bool) -> &'static str {
     if preview { "Starting capture…" } else { "Preview hidden" }
 }
 
+/// Where each of `count` tiles goes on the stage, in order; Spotlight puts the first one large.
+fn tile_rects(layout: StageLayout, area: Rect, count: usize) -> Vec<Rect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut rects = match layout {
+        StageLayout::Grid => {
+            let columns = (count as f32).sqrt().ceil() as usize;
+            cells(area, columns, count.div_ceil(columns))
+        }
+        StageLayout::SideBySide => cells(area, count, 1),
+        StageLayout::Stacked => cells(area, 1, count),
+        StageLayout::Spotlight => spotlight_rects(area, count),
+    };
+    rects.truncate(count);
+    rects
+}
+
+/// Equal cells, row by row, filling `area` with TILE_GAP between them.
+fn cells(area: Rect, columns: usize, rows: usize) -> Vec<Rect> {
+    let size = egui::vec2(
+        (area.width() - TILE_GAP * (columns - 1) as f32) / columns as f32,
+        (area.height() - TILE_GAP * (rows - 1) as f32) / rows as f32,
+    );
+    (0..columns * rows)
+        .map(|index| {
+            let cell = egui::vec2((index % columns) as f32, (index / columns) as f32);
+            Rect::from_min_size(area.min + cell * (size + egui::Vec2::splat(TILE_GAP)), size)
+        })
+        .collect()
+}
+
+fn spotlight_rects(area: Rect, count: usize) -> Vec<Rect> {
+    if count == 1 {
+        return vec![area];
+    }
+    let strip_top = area.bottom() - area.height() * SPOTLIGHT_STRIP;
+    let large = Rect::from_min_max(area.min, egui::pos2(area.right(), strip_top - TILE_GAP));
+    let strip = Rect::from_min_max(egui::pos2(area.left(), strip_top), area.max);
+    let small = cells(strip, (count - 1).max(SPOTLIGHT_MIN_SLOTS), 1);
+    std::iter::once(large).chain(small).collect()
+}
+
 /// Largest rect with the image's aspect ratio that fits centered inside `container`.
 fn fit_rect(image: egui::Vec2, container: Rect) -> Rect {
     let scale = f32::min(container.width() / image.x, container.height() / image.y);
     Rect::from_center_size(container.center(), image * scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_layout_places_each_stream_inside_the_stage_without_overlap() {
+        let area = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1200.0, 700.0));
+        for layout in StageLayout::ALL {
+            assert!(tile_rects(layout, area, 0).is_empty());
+            for count in 1..=7 {
+                let rects = tile_rects(layout, area, count);
+                assert_eq!(rects.len(), count, "{layout:?} with {count}");
+                for (index, rect) in rects.iter().enumerate() {
+                    assert!(area.expand(0.01).contains_rect(*rect), "{layout:?} {count}: {rect:?} outside");
+                    assert!(rect.width() > 0.0 && rect.height() > 0.0);
+                    for other in &rects[index + 1..] {
+                        assert!(!rect.shrink(0.01).intersects(*other), "{layout:?} {count}: overlap");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spotlight_keeps_the_first_stream_largest() {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0));
+        let rects = tile_rects(StageLayout::Spotlight, area, 3);
+        assert!(rects[1..].iter().all(|small| small.area() < rects[0].area() / 4.0));
+    }
 }

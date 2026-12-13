@@ -4,7 +4,7 @@
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Stroke};
 
 use super::theme::{self, icon};
-use super::{App, update_notice};
+use super::{App, StageLayout, update_notice};
 use crate::room::{NetworkStatus, Reach};
 use crate::sender::Quality;
 
@@ -110,6 +110,7 @@ impl App {
             });
         }
         self.quality_picker(ui);
+        self.layout_picker(ui);
         let has_update_notice = !matches!(*self.updates.lock().unwrap(), crate::update::UpdateState::UpToDate);
         if has_update_notice {
             ui.menu_button("Update", |ui| update_notice(ui, &self.updates));
@@ -136,6 +137,22 @@ impl App {
         {
             room.set_quality(self.quality);
         }
+    }
+
+    fn layout_picker(&mut self, ui: &mut egui::Ui) {
+        egui::ComboBox::from_id_salt("layout")
+            .selected_text(RichText::new(theme::with_icon(icon::SQUARES_FOUR, self.layout.label())).size(12.0))
+            .show_ui(ui, |ui| {
+                for layout in StageLayout::ALL {
+                    ui.selectable_value(&mut self.layout, layout, layout.label());
+                }
+                ui.separator();
+                let mut show_own = !self.hide_own_stream;
+                ui.checkbox(&mut show_own, "Show my stream").on_hover_text("Hiding it here keeps it going out live");
+                self.hide_own_stream = !show_own;
+            })
+            .response
+            .on_hover_text("How open streams are arranged");
     }
 
     /// Confirm the screen or window and audio scope before starting a Windows share.

@@ -39,6 +39,11 @@ Each sharer uploads one stream per viewer, so 1080p30 to 4 viewers needs roughly
 - Sharing computer sound needs Windows 10 version 2004 or newer.
 - Software H.264 encoding: 1080p60 is not offered until hardware encoding lands.
 
+## Roadmap
+
+- Camera: share a webcam instead of the screen (one video per person at first).
+- Camera and screen at the same time: a second video track per person, so friends see both.
+
 ## Building
 
 ```sh

@@ -47,13 +47,12 @@ impl App {
 
         let show_hint = !stuck.is_empty() || firewall_blocked();
         panel_header(ui, &people);
-        let streams = self.streams();
         egui::ScrollArea::vertical().auto_shrink(false).max_height(ui.available_height() - if show_hint { 120.0 } else { 0.0 }).show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin::same(8)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for person in &people {
                     let focusable = match &person.stream {
-                        Stream::Local => streams.contains(&Stream::Local),
+                        Stream::Local => person.live,
                         Stream::Peer(id) => person.live && self.textures.contains_key(id),
                     };
                     let selected = focusable && self.focused.as_ref() == Some(&person.stream);
@@ -115,13 +114,14 @@ impl App {
             ui.label(RichText::new("connecting…").size(11.0).color(theme::TEXT_FAINT));
             return;
         }
-        if let (Stream::Peer(id), true, Some(room)) = (&person.stream, person.live, &self.room) {
-            if room.mixer.stream_hidden(id) {
-                if theme::button(ui, "Watch", &theme::SECONDARY, 22.0).clicked() {
-                    self.watch_stream(&person.stream);
-                }
-                return;
+        if person.live && self.stream_hidden(&person.stream) {
+            let label = if person.stream == Stream::Local { "Show" } else { "Watch" };
+            if theme::button(ui, label, &theme::SECONDARY, 22.0).clicked() {
+                self.watch_stream(&person.stream);
             }
+            return;
+        }
+        if let (Stream::Peer(id), true, Some(room)) = (&person.stream, person.live, &self.room) {
             mute_toggle(ui, &room.mixer, id);
         }
         if person.live {
