@@ -1,4 +1,5 @@
-//! Screen capture on Linux through the XDG ScreenCast portal + PipeWire (works on Wayland and X11).
+//! Screen and camera capture on Linux through the XDG ScreenCast and Camera portals + PipeWire
+//! (works on Wayland and X11).
 
 use std::os::fd::OwnedFd;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
@@ -6,6 +7,7 @@ use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use ashpd::desktop::PersistMode;
+use ashpd::desktop::camera::Camera;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use pipewire as pw;
 use pw::spa;
@@ -14,6 +16,12 @@ use pw::spa::param::video::VideoFormat;
 use super::{Frame, Source};
 
 const BYTES_PER_PIXEL: usize = 4;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Screen,
+    Camera,
+}
 
 /// Stops the capture when dropped.
 pub struct CaptureHandle {
@@ -41,11 +49,29 @@ pub fn start(
     on_error: impl Fn(String) + Send + 'static,
     _gpu: super::GpuEncode,
 ) -> CaptureHandle {
+    spawn(Kind::Screen, frames, recycled, on_error)
+}
+
+/// Asks the system for camera access and streams the default camera until the handle is dropped.
+pub fn start_camera(
+    frames: SyncSender<Frame>,
+    recycled: Receiver<Vec<u8>>,
+    on_error: impl Fn(String) + Send + 'static,
+) -> CaptureHandle {
+    spawn(Kind::Camera, frames, recycled, on_error)
+}
+
+fn spawn(
+    kind: Kind,
+    frames: SyncSender<Frame>,
+    recycled: Receiver<Vec<u8>>,
+    on_error: impl Fn(String) + Send + 'static,
+) -> CaptureHandle {
     let (quit_tx, quit_rx) = pw::channel::channel();
     thread::Builder::new()
         .name("capture".into())
         .spawn(move || {
-            if let Err(error) = run(frames, recycled, quit_rx) {
+            if let Err(error) = run(kind, frames, recycled, quit_rx) {
                 on_error(format!("{error:#}"));
             }
         })
@@ -53,11 +79,29 @@ pub fn start(
     CaptureHandle { quit: quit_tx }
 }
 
-fn run(frames: SyncSender<Frame>, recycled: Receiver<Vec<u8>>, quit: pw::channel::Receiver<()>) -> Result<()> {
+fn run(kind: Kind, frames: SyncSender<Frame>, recycled: Receiver<Vec<u8>>, quit: pw::channel::Receiver<()>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    // The portal session must outlive the PipeWire stream, so keep it in scope.
-    let (_proxy, _session, node_id, fd) = runtime.block_on(open_portal())?;
-    stream_frames(node_id, fd, frames, recycled, quit)
+    match kind {
+        Kind::Screen => {
+            // The portal session must outlive the PipeWire stream, so keep it in scope.
+            let (_proxy, _session, node_id, fd) = runtime.block_on(open_portal())?;
+            stream_frames(kind, Some(node_id), fd, frames, recycled, quit)
+        }
+        // The camera remote only holds cameras; PipeWire links us to the default one.
+        Kind::Camera => {
+            let fd = runtime.block_on(open_camera_portal())?;
+            stream_frames(kind, None, fd, frames, recycled, quit)
+        }
+    }
+}
+
+async fn open_camera_portal() -> Result<OwnedFd> {
+    let camera = Camera::new().await.context("camera portal unavailable")?;
+    if !camera.is_present().await? {
+        return Err(anyhow!("No camera found"));
+    }
+    camera.request_access(Default::default()).await?.response().context("camera access was denied")?;
+    Ok(camera.open_pipe_wire_remote(Default::default()).await?)
 }
 
 async fn open_portal() -> Result<(Screencast, ashpd::desktop::Session<Screencast>, u32, OwnedFd)> {
@@ -91,14 +135,16 @@ async fn open_portal() -> Result<(Screencast, ashpd::desktop::Session<Screencast
 struct StreamState {
     width: usize,
     height: usize,
-    supported_format: bool,
+    /// None until PipeWire settles on a format we can read.
+    format: Option<VideoFormat>,
     frames: SyncSender<Frame>,
     recycled: Receiver<Vec<u8>>,
     spare: Option<Vec<u8>>,
 }
 
 fn stream_frames(
-    node_id: u32,
+    kind: Kind,
+    node_id: Option<u32>,
     fd: OwnedFd,
     frames: SyncSender<Frame>,
     recycled: Receiver<Vec<u8>>,
@@ -122,14 +168,17 @@ fn stream_frames(
         pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Video",
             *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Screen",
+            *pw::keys::MEDIA_ROLE => match kind {
+                Kind::Screen => "Screen",
+                Kind::Camera => "Camera",
+            },
         },
     )?;
 
     let state = StreamState {
         width: 0,
         height: 0,
-        supported_format: false,
+        format: None,
         frames,
         recycled,
         spare: None,
@@ -148,11 +197,17 @@ fn stream_frames(
         .process(on_frame)
         .register()?;
 
-    let format_bytes = serialize_format_offer()?;
-    let mut params = [spa::pod::Pod::from_bytes(&format_bytes).ok_or_else(|| anyhow!("invalid format pod"))?];
+    let mut pods = vec![serialize(format_offer())?];
+    if let Kind::Camera = kind {
+        pods.push(serialize(mapped_memory_buffers())?);
+    }
+    let mut params = pods
+        .iter()
+        .map(|bytes| spa::pod::Pod::from_bytes(bytes).ok_or_else(|| anyhow!("invalid param pod")))
+        .collect::<Result<Vec<_>>>()?;
     stream.connect(
         spa::utils::Direction::Input,
-        Some(node_id),
+        node_id,
         pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params,
     )?;
@@ -172,19 +227,18 @@ fn on_format_changed(_: &pw::stream::Stream, state: &mut StreamState, id: u32, p
     }
     state.width = info.size().width as usize;
     state.height = info.size().height as usize;
-    state.supported_format = matches!(info.format(), VideoFormat::BGRx | VideoFormat::BGRA);
+    state.format = Some(info.format()).filter(|format| matches!(*format, VideoFormat::BGRx | VideoFormat::BGRA | VideoFormat::YUY2));
 }
 
 fn on_frame(stream: &pw::stream::Stream, state: &mut StreamState) {
     let Some(mut buffer) = stream.dequeue_buffer() else { return };
-    if !state.supported_format || state.width == 0 {
-        return;
-    }
+    let Some(format) = state.format.filter(|_| state.width > 0) else { return };
     let Some(data) = buffer.datas_mut().first_mut() else { return };
 
     let chunk = data.chunk();
     let offset = chunk.offset() as usize;
-    let row_bytes = state.width * BYTES_PER_PIXEL;
+    let source_bytes_per_pixel = if format == VideoFormat::YUY2 { 2 } else { BYTES_PER_PIXEL };
+    let row_bytes = state.width * source_bytes_per_pixel;
     let stride = match chunk.stride() {
         stride if stride > 0 => stride as usize,
         _ => row_bytes,
@@ -201,9 +255,14 @@ fn on_frame(stream: &pw::stream::Stream, state: &mut StreamState) {
 
     let mut packed = state.spare.take().or_else(|| state.recycled.try_recv().ok()).unwrap_or_default();
     packed.clear();
-    packed.reserve(row_bytes * state.height);
+    packed.reserve(state.width * BYTES_PER_PIXEL * state.height);
     for row in bytes[offset..].chunks(stride).take(state.height) {
-        packed.extend_from_slice(&row[..row_bytes]);
+        let row = &row[..row_bytes];
+        if format == VideoFormat::YUY2 {
+            yuy2_to_bgrx(row, &mut packed);
+        } else {
+            packed.extend_from_slice(row);
+        }
     }
 
     let frame = Frame {
@@ -219,12 +278,26 @@ fn on_frame(stream: &pw::stream::Stream, state: &mut StreamState) {
     }
 }
 
-/// Offers only packed 32-bit BGR formats in shared memory, which every compositor supports.
-fn serialize_format_offer() -> Result<Vec<u8>> {
+/// Converts one row of YUY2 (Y0 U Y1 V, BT.601 limited range, what webcams send) to BGRx.
+fn yuy2_to_bgrx(row: &[u8], out: &mut Vec<u8>) {
+    for pair in row.chunks_exact(4) {
+        let (u, v) = (pair[1] as i32 - 128, pair[3] as i32 - 128);
+        for y in [pair[0], pair[2]] {
+            let luma = 298 * (y as i32 - 16) + 128;
+            let channel = |value: i32| (value >> 8).clamp(0, 255) as u8;
+            out.extend_from_slice(&[channel(luma + 516 * u), channel(luma - 100 * u - 208 * v), channel(luma + 409 * v), 255]);
+        }
+    }
+}
+
+/// Offers packed 32-bit BGR (screens; every compositor supports it) and YUY2 (webcams), in
+/// shared memory. A webcam picks its first matching mode, which is its preferred one.
+// ponytail: webcams send HD at 30 fps only as MJPEG, which needs a JPEG decoder; YUY2 caps most at 640x480@30.
+fn format_offer() -> spa::pod::Object {
     use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
     use spa::utils::{Fraction, Rectangle};
 
-    let object = spa::pod::object!(
+    spa::pod::object!(
         spa::utils::SpaTypes::ObjectParamFormat,
         spa::param::ParamType::EnumFormat,
         spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
@@ -236,7 +309,8 @@ fn serialize_format_offer() -> Result<Vec<u8>> {
             Id,
             VideoFormat::BGRx,
             VideoFormat::BGRx,
-            VideoFormat::BGRA
+            VideoFormat::BGRA,
+            VideoFormat::YUY2
         ),
         spa::pod::property!(
             FormatProperties::VideoSize,
@@ -256,10 +330,60 @@ fn serialize_format_offer() -> Result<Vec<u8>> {
             Fraction { num: 0, denom: 1 },
             Fraction { num: 1000, denom: 1 }
         ),
-    );
+    )
+}
+
+/// Webcams (V4L2) hand out DMA-BUFs unless told otherwise, which we cannot read; this asks for
+/// plain mapped memory instead.
+fn mapped_memory_buffers() -> spa::pod::Object {
+    use spa::utils::{Choice, ChoiceEnum, ChoiceFlags};
+
+    let mem_ptr = 1 << spa::sys::SPA_DATA_MemPtr;
+    let data_type = Choice(ChoiceFlags::empty(), ChoiceEnum::Flags { default: mem_ptr, flags: vec![mem_ptr] });
+    spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+        id: spa::param::ParamType::Buffers.as_raw(),
+        properties: vec![spa::pod::Property {
+            key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+            flags: spa::pod::PropertyFlags::empty(),
+            value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(data_type)),
+        }],
+    }
+}
+
+fn serialize(object: spa::pod::Object) -> Result<Vec<u8>> {
     let (cursor, _) = spa::pod::serialize::PodSerializer::serialize(
         std::io::Cursor::new(Vec::new()),
         &spa::pod::Value::Object(object),
     )?;
     Ok(cursor.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::yuy2_to_bgrx;
+
+    #[test]
+    #[ignore = "needs a camera and the camera portal"]
+    fn streams_frames_from_the_default_camera() {
+        let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel(1);
+        let (_recycle_tx, recycle_rx) = std::sync::mpsc::channel();
+        let (error_tx, error_rx) = std::sync::mpsc::channel();
+        let _camera = super::start_camera(frames_tx, recycle_rx, move |error| error_tx.send(error).unwrap());
+        let frame = frames_rx.recv_timeout(std::time::Duration::from_secs(10));
+        let error = error_rx.recv_timeout(std::time::Duration::from_millis(200));
+        let frame = frame.unwrap_or_else(|_| panic!("no camera frame within 10 s: {error:?}"));
+        assert_eq!(frame.data.len(), frame.width as usize * frame.height as usize * 4);
+        println!("camera frame {}x{}", frame.width, frame.height);
+    }
+
+    #[test]
+    fn converts_yuy2_black_white_and_red() {
+        let mut out = Vec::new();
+        // Black then white sharing neutral chroma; then two pixels of pure red (Y 81, U 90, V 240).
+        yuy2_to_bgrx(&[16, 128, 235, 128, 81, 90, 81, 240], &mut out);
+        assert_eq!(&out[..8], &[0, 0, 0, 255, 255, 255, 255, 255]);
+        let red = &out[8..12];
+        assert!(red[0] < 5 && red[1] < 5 && red[2] > 250, "{red:?}");
+    }
 }

@@ -1,8 +1,12 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{CaptureHandle, list_sources, start};
+pub use linux::{CaptureHandle, list_sources, start, start_camera};
 
+#[cfg(windows)]
+mod camera_windows;
+#[cfg(windows)]
+pub use camera_windows::start_camera;
 #[cfg(windows)]
 mod gpu_encoder;
 #[cfg(windows)]

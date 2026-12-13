@@ -38,11 +38,12 @@ Each sharer uploads one stream per viewer, so 1080p30 to 4 viewers needs roughly
 - Bitrate does not adapt to network conditions yet.
 - Sharing computer sound needs Windows 10 version 2004 or newer.
 - Software H.264 encoding: 1080p60 is not offered until hardware encoding lands.
+- Camera on Linux tops out around 640x480 at 30 fps: most webcams send HD at that rate only as MJPEG, which is not decoded yet.
 
 ## Roadmap
 
-- Camera: share a webcam instead of the screen (one video per person at first).
-- Camera and screen at the same time: a second video track per person, so friends see both.
+- Camera and screen at the same time: a second video track per person, so friends see both (today it is one or the other).
+- HD camera on Linux: decode MJPEG webcam modes.
 
 ## Building
 

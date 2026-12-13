@@ -59,19 +59,17 @@ impl App {
             .inner_margin(Margin::same(2))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                let clicked = if sharing {
-                    stop_button(ui)
+                if sharing {
+                    if stop_button(ui)
+                        && let Some(room) = &mut self.room
+                    {
+                        room.stop_share();
+                    }
                 } else {
-                    theme::button(ui, theme::with_icon(icon::MONITOR, "Choose what to share"), &theme::PRIMARY, 26.0).clicked()
-                };
-                if clicked {
-                    if sharing {
-                        if let Some(room) = &mut self.room {
-                            room.stop_share();
-                        }
-                    } else {
+                    if theme::button(ui, theme::with_icon(icon::MONITOR, "Choose what to share"), &theme::PRIMARY, 26.0).clicked() {
                         self.start_sharing();
                     }
+                    camera_button(ui, &mut self.room);
                 }
                 let Some(room) = &mut self.room else { return };
                 let mut share_audio = room.share_audio();
@@ -224,6 +222,16 @@ impl App {
         } else if modal.inner.1 || modal.should_close() {
             self.picking = None;
         }
+    }
+}
+
+/// Shares the camera instead of a screen; only one of them goes out at a time for now.
+pub(super) fn camera_button(ui: &mut egui::Ui, room: &mut Option<crate::room::Room>) {
+    let clicked = theme::button(ui, theme::with_icon(icon::USER, "Camera"), &theme::SECONDARY, 26.0)
+        .on_hover_text("Share your camera instead of your screen")
+        .clicked();
+    if clicked && let Some(room) = room {
+        room.start_camera();
     }
 }
 

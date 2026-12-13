@@ -36,7 +36,7 @@ impl App {
 
     fn empty_state(&mut self, ui: &mut egui::Ui) {
         let area = ui.available_rect_before_wrap();
-        let card = Rect::from_center_size(area.center(), egui::vec2(area.width().min(448.0), 206.0));
+        let card = Rect::from_center_size(area.center(), egui::vec2(area.width().min(448.0), 240.0));
         let painter = ui.painter();
         painter.rect_filled(card, CornerRadius::same(12), theme::SURFACE.gamma_multiply(0.4));
         theme::dashed_rect(painter, card.shrink(0.5), 12.0, theme::BORDER);
@@ -76,6 +76,8 @@ impl App {
             if theme::button(ui, label, &theme::PRIMARY, 30.0).clicked() {
                 self.start_sharing();
             }
+            ui.add_space(6.0);
+            super::topbar::camera_button(ui, &mut self.room);
         });
     }
 
@@ -218,7 +220,7 @@ impl App {
             let (eye, label) = if self.preview { (icon::EYE_SLASH, "Hide preview") } else { (icon::EYE, "Show preview") };
             let text = RichText::new(theme::with_icon(eye, label)).size(12.0);
             if theme::button(ui, text, &theme::SECONDARY, theme::CONTROL_HEIGHT)
-                .on_hover_text("Your screen keeps going out to the room; hiding only saves GPU/CPU here")
+                .on_hover_text("Your stream keeps going out to the room; hiding only saves GPU/CPU here")
                 .clicked()
             {
                 self.preview = !self.preview;
@@ -253,7 +255,7 @@ impl App {
             ui.painter().text(circle.center(), egui::Align2::CENTER_CENTER, icon::LIGHTNING, egui::FontId::proportional(18.0), theme::OK);
             ui.add_space(6.0);
             ui.label(theme::strong("Local preview paused", 12.5).color(theme::TEXT));
-            ui.label(RichText::new("Your screen is still going out live. Hiding it here only saves GPU/CPU.").size(11.0).color(theme::TEXT_MUTED));
+            ui.label(RichText::new("Your stream is still going out live. Hiding it here only saves GPU/CPU.").size(11.0).color(theme::TEXT_MUTED));
             ui.add_space(6.0);
             if theme::button(ui, RichText::new("Resume local preview").size(12.0), &theme::SECONDARY, theme::CONTROL_HEIGHT).clicked() {
                 self.preview = true;

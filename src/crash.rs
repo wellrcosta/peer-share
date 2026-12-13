@@ -43,6 +43,9 @@ pub struct SharedSource {
     /// None where the system picker chose it (Linux): that picker is shown again.
     pub label: Option<String>,
     pub process_id: Option<u32>,
+    /// The camera was shared, not a screen.
+    #[serde(default)]
+    pub camera: bool,
 }
 
 /// This instance's marker, kept open so its lock lives as long as the process.

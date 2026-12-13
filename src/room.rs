@@ -119,6 +119,8 @@ pub struct Room {
     share_audio: bool,
     /// The app whose sound is shared, when sharing one window; None shares all other apps.
     shared_process: Option<u32>,
+    /// The share is the camera, not a screen.
+    camera: bool,
     nick: String,
     /// Sharing state last handed to the crash handler, to notice when sharing ends on its own.
     remembered_sharing: bool,
@@ -159,6 +161,7 @@ impl Room {
             system_audio: None,
             share_audio: true,
             shared_process: None,
+            camera: false,
             nick,
             remembered_sharing: false,
         };
@@ -185,6 +188,7 @@ impl Room {
             sharing: sharing.then(|| crash::SharedSource {
                 label: self.share_label.clone(),
                 process_id: self.shared_process,
+                camera: self.camera,
             }),
         }));
     }
@@ -193,6 +197,23 @@ impl Room {
     pub fn start_share(&mut self, source: Option<Source>) {
         self.shared_process = source.as_ref().and_then(|source| source.process_id);
         self.share_label = source.as_ref().map(|source| source.label.clone());
+        self.camera = false;
+        self.prepare_share();
+        self.share = Some(sender::Share::start(self.shared.clone(), self.net.clone(), source));
+        self.remember_for_restart();
+    }
+
+    /// Shares the default camera instead of a screen.
+    pub fn start_camera(&mut self) {
+        self.shared_process = None;
+        self.share_label = Some("Camera".into());
+        self.camera = true;
+        self.prepare_share();
+        self.share = Some(sender::Share::start_camera(self.shared.clone(), self.net.clone()));
+        self.remember_for_restart();
+    }
+
+    fn prepare_share(&mut self) {
         self.system_audio = None; // restarted for the new source by sync_system_audio
         // Each share starts from the user's pick again.
         let ceiling = self.shared.adapter.lock().unwrap().ceiling();
@@ -201,9 +222,7 @@ impl Room {
         *self.shared.viewer_loss.lock().unwrap() = 0.0; // reports from an earlier share are stale
         self.shared.update(|view| view.sharing = true);
         self.net.send(NetCommand::SetSharing(true));
-        self.share = Some(sender::Share::start(self.shared.clone(), self.net.clone(), source));
         self.remembered_sharing = true;
-        self.remember_for_restart();
     }
 
     pub fn share_audio(&self) -> bool {

@@ -166,6 +166,10 @@ impl App {
         let Some(room) = &mut self.room else { return };
         room.set_share_audio(rejoin.share_audio);
         let Some(shared) = rejoin.sharing else { return };
+        if shared.camera {
+            room.start_camera();
+            return;
+        }
         match capture::list_sources() {
             // The system picker (Linux) never says what was chosen: ask again.
             None => room.start_share(None),
@@ -505,7 +509,7 @@ mod tests {
     #[test]
     fn finds_the_same_source_after_a_restart() {
         let sources = [source("Screen 1", None), source("Docs - Browser", Some(7)), source("Mail - Browser", Some(7))];
-        let shared = |label: &str, process_id| SharedSource { label: Some(label.into()), process_id };
+        let shared = |label: &str, process_id| SharedSource { label: Some(label.into()), process_id, camera: false };
 
         assert_eq!(find_same_source(&sources, &shared("Screen 1", None)), Some(0));
         assert_eq!(find_same_source(&sources, &shared("Mail - Browser", Some(7))), Some(2));

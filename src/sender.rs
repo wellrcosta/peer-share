@@ -15,6 +15,8 @@ use openh264::formats::{BgraSliceU8, YUVBuffer};
 
 use crate::adaptive::Health;
 use crate::capture::{self, CaptureHandle, EncodedPacket, Frame, GpuEncode, Source};
+
+type StartCapture = Box<dyn FnOnce(mpsc::SyncSender<Frame>, Receiver<Vec<u8>>, Box<dyn Fn(String) + Send>, GpuEncode) -> CaptureHandle>;
 use crate::net::{NetCommand, NetHandle};
 use crate::room::{DecodedFrame, Shared};
 
@@ -123,6 +125,17 @@ pub struct Share {
 impl Share {
     /// `source` is None where the system shows its own picker (Linux).
     pub fn start(shared: Arc<Shared>, net: NetHandle, source: Option<Source>) -> Share {
+        let start_capture = Box::new(|frames, recycled, on_error, gpu| capture::start(source, frames, recycled, on_error, gpu));
+        Self::spawn(shared, net, start_capture, UsageType::ScreenContentRealTime)
+    }
+
+    /// Shares the default camera instead of a screen (always encoded on the CPU).
+    pub fn start_camera(shared: Arc<Shared>, net: NetHandle) -> Share {
+        let start_capture = Box::new(|frames, recycled, on_error, _gpu| capture::start_camera(frames, recycled, on_error));
+        Self::spawn(shared, net, start_capture, UsageType::CameraVideoRealTime)
+    }
+
+    fn spawn(shared: Arc<Shared>, net: NetHandle, start_capture: StartCapture, usage: UsageType) -> Share {
         // Capacity 1 + drop-when-full in capture = always encode the newest frame.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(1);
         let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
@@ -132,14 +145,13 @@ impl Share {
             shared: shared.clone(),
             on_packet: Arc::new(gpu_packet_sink(shared.clone(), net.clone())),
         };
-        let capture = capture::start(source, frame_tx, recycle_rx, move |error| {
-            error_shared.update(|view| view.status = error);
-        }, gpu);
+        let on_error = Box::new(move |error| error_shared.update(|view| view.status = error));
+        let capture = start_capture(frame_tx, recycle_rx, on_error, gpu);
 
         thread::Builder::new()
             .name("encoder".into())
             .spawn(move || {
-                let result = run_encoder(frame_rx, recycle_tx, &shared, &net);
+                let result = run_encoder(frame_rx, recycle_tx, &shared, &net, usage);
                 net.send(NetCommand::SetSharing(false));
                 shared.update(|view| {
                     view.sharing = false;
@@ -165,9 +177,9 @@ struct EncoderState {
 }
 
 impl EncoderState {
-    fn new(width: u32, height: u32, quality: Quality) -> Result<Self> {
+    fn new(width: u32, height: u32, quality: Quality, usage: UsageType) -> Result<Self> {
         let config = EncoderConfig::new()
-            .usage_type(UsageType::ScreenContentRealTime)
+            .usage_type(usage)
             .bitrate(BitRate::from_bps(quality.bitrate_bps()))
             .max_frame_rate(FrameRate::from_hz(quality.fps() as f32))
             .intra_frame_period(IntraFramePeriod::from_num_frames(quality.fps() * KEYFRAME_INTERVAL_SECS))
@@ -229,7 +241,7 @@ impl StatsWindow {
     }
 }
 
-fn run_encoder(frames: Receiver<Frame>, recycle: Sender<Vec<u8>>, shared: &Shared, net: &NetHandle) -> Result<()> {
+fn run_encoder(frames: Receiver<Frame>, recycle: Sender<Vec<u8>>, shared: &Shared, net: &NetHandle, usage: UsageType) -> Result<()> {
     let mut encoder: Option<EncoderState> = None;
     let mut resizer = Resizer::new();
     let mut scaled = Vec::new();
@@ -267,7 +279,7 @@ fn run_encoder(frames: Receiver<Frame>, recycle: Sender<Vec<u8>>, shared: &Share
         }
 
         if !encoder.as_ref().is_some_and(|e| e.matches(width, height, quality)) {
-            encoder = Some(EncoderState::new(width, height, quality)?);
+            encoder = Some(EncoderState::new(width, height, quality, usage)?);
         }
         let state = encoder.as_mut().expect("encoder initialized above");
         state.yuv.read_bgra8(BgraSliceU8::new(pixels, (width as usize, height as usize)));
