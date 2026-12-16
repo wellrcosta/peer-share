@@ -31,6 +31,8 @@ use crate::sender::{KEYFRAME_INTERVAL_SECS, Quality};
 const STUDIO_RANGE_BT601: u32 = 1 << 4;
 /// Media Foundation times are in 100 ns units.
 const TICKS_PER_SECOND: u64 = 10_000_000;
+/// Top of the -7..=7 range of SetGPUThreadPriority.
+const MAX_GPU_THREAD_PRIORITY: i32 = 7;
 
 pub struct Encoder {
     source_size: (u32, u32),
@@ -70,6 +72,8 @@ impl Encoder {
             MFStartup(MF_VERSION, MFSTARTUP_LITE).context("MFStartup")?;
             // The encoder uses the device from its own threads while capture uses the context.
             context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+            // Our few copies and conversions go ahead of a game's rendering. Encoding works without it.
+            let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(MAX_GPU_THREAD_PRIORITY);
         }
         let video_device: ID3D11VideoDevice = device.cast().context("no D3D11 video device")?;
         let video_context: ID3D11VideoContext = context.cast().context("no D3D11 video context")?;

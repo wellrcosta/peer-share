@@ -10,6 +10,10 @@ pub use camera_windows::start_camera;
 #[cfg(windows)]
 mod gpu_encoder;
 #[cfg(windows)]
+mod priority_windows;
+#[cfg(windows)]
+pub use priority_windows::raise_priority;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{CaptureHandle, list_sources, start};

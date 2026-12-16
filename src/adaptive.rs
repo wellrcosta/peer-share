@@ -7,10 +7,16 @@ use crate::sender::Quality;
 
 /// Seconds of trouble before stepping down: long enough to ignore a single hiccup.
 const STEP_DOWN_AFTER: u32 = 3;
-/// Seconds of health before stepping back up. Doubles each time a step up fails again,
-/// so a connection that can't hold a level stops being retried every few seconds.
-const FIRST_STEP_UP_AFTER: u32 = 20;
-const MAX_STEP_UP_AFTER: u32 = 160;
+/// Seconds of health before stepping back up. Doubles each time a step up fails right away,
+/// so a level that can't be held stops being retried every few seconds.
+const FIRST_STEP_UP_AFTER: u32 = 10;
+const MAX_STEP_UP_AFTER: u32 = 60;
+/// A step up that lasts this many seconds worked: later trouble is new (the next battle in a
+/// game, say) and doesn't slow down the way back up.
+const STEP_UP_HELD_AFTER: u32 = 15;
+/// Healthy seconds one bad second takes away. Not all of them: short spikes are normal in games
+/// and would otherwise keep the quality down forever.
+const BAD_SECOND_COST: u32 = 3;
 /// Seconds ignored after each change: a new encoder and its stats need time to settle.
 const SETTLE: u32 = 5;
 /// Packet loss reported by the worst viewer that counts as a network problem.
@@ -61,7 +67,8 @@ pub struct Adapter {
     good_seconds: u32,
     settle_seconds: u32,
     step_up_after: u32,
-    last_step_was_up: bool,
+    /// Since the last step up, until it has held or failed.
+    seconds_since_step_up: Option<u32>,
 }
 
 impl Adapter {
@@ -74,7 +81,7 @@ impl Adapter {
             good_seconds: 0,
             settle_seconds: 0,
             step_up_after: FIRST_STEP_UP_AFTER,
-            last_step_was_up: false,
+            seconds_since_step_up: None,
         }
     }
 
@@ -90,13 +97,14 @@ impl Adapter {
 
     /// Call about once a second while sharing. Returns the quality to use when it changes.
     pub fn tick(&mut self, health: &Health) -> Option<Quality> {
+        self.track_step_up();
         if self.settle_seconds > 0 {
             self.settle_seconds -= 1;
             return None;
         }
         match health.problem() {
             Some(reason) => {
-                self.good_seconds = 0;
+                self.good_seconds = self.good_seconds.saturating_sub(BAD_SECOND_COST);
                 self.bad_seconds += 1;
                 (self.bad_seconds >= STEP_DOWN_AFTER).then(|| self.step_down(reason)).flatten()
             }
@@ -111,12 +119,21 @@ impl Adapter {
         }
     }
 
+    /// Forgets earlier failed attempts once a step up has held.
+    fn track_step_up(&mut self) {
+        let Some(seconds) = &mut self.seconds_since_step_up else { return };
+        *seconds += 1;
+        if *seconds >= STEP_UP_HELD_AFTER {
+            self.seconds_since_step_up = None;
+            self.step_up_after = FIRST_STEP_UP_AFTER;
+        }
+    }
+
     fn step_down(&mut self, reason: Reason) -> Option<Quality> {
         let lower = self.current.lower()?;
-        if self.last_step_was_up {
+        if self.seconds_since_step_up.take().is_some() {
             self.step_up_after = (self.step_up_after * 2).min(MAX_STEP_UP_AFTER);
         }
-        self.last_step_was_up = false;
         self.reason = Some(reason);
         Some(self.change_to(lower))
     }
@@ -127,10 +144,9 @@ impl Adapter {
         while higher.lower() != Some(self.current) {
             higher = higher.lower()?;
         }
-        self.last_step_was_up = true;
+        self.seconds_since_step_up = Some(0);
         if higher == self.ceiling {
             self.reason = None;
-            self.step_up_after = FIRST_STEP_UP_AFTER;
         }
         Some(self.change_to(higher))
     }
@@ -191,6 +207,40 @@ mod tests {
         run(&mut adapter, &LOSSY, SETTLE + STEP_DOWN_AFTER); // fails again
         assert_eq!(run(&mut adapter, &HEALTHY, SETTLE + FIRST_STEP_UP_AFTER), None);
         assert_eq!(run(&mut adapter, &HEALTHY, FIRST_STEP_UP_AFTER), Some(Quality::Text720));
+    }
+
+    #[test]
+    fn short_spikes_only_delay_the_way_back_up() {
+        let mut adapter = Adapter::new(Quality::Motion1080);
+        run(&mut adapter, &SLOW_PC, 40);
+        assert_eq!(adapter.lowered(), Some((Quality::Saver360, Reason::Computer)));
+        for _ in 0..12 {
+            run(&mut adapter, &HEALTHY, 9);
+            run(&mut adapter, &SLOW_PC, 1);
+        }
+        assert_eq!(adapter.lowered(), None);
+    }
+
+    #[test]
+    fn every_calm_after_a_battle_recovers_in_about_a_minute() {
+        let mut adapter = Adapter::new(Quality::Motion1080);
+        for _ in 0..5 {
+            run(&mut adapter, &SLOW_PC, 60);
+            assert_eq!(adapter.lowered(), Some((Quality::Saver360, Reason::Computer)));
+            run(&mut adapter, &HEALTHY, 70);
+            assert_eq!(adapter.lowered(), None);
+        }
+    }
+
+    #[test]
+    fn a_ceiling_that_never_holds_is_retried_less_and_less() {
+        let mut adapter = Adapter::new(Quality::Motion1080);
+        run(&mut adapter, &SLOW_PC, STEP_DOWN_AFTER);
+        for wait in [10, 20, 40, 60, 60] {
+            assert_eq!(run(&mut adapter, &HEALTHY, SETTLE + wait - 1), None);
+            assert_eq!(run(&mut adapter, &HEALTHY, 1), Some(Quality::Motion1080));
+            assert_eq!(run(&mut adapter, &SLOW_PC, SETTLE + STEP_DOWN_AFTER), Some(Quality::Motion720));
+        }
     }
 
     #[test]

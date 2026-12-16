@@ -136,6 +136,8 @@ impl Share {
     }
 
     fn spawn(shared: Arc<Shared>, net: NetHandle, start_capture: StartCapture, usage: UsageType) -> Share {
+        #[cfg(windows)]
+        capture::raise_priority();
         // Capacity 1 + drop-when-full in capture = always encode the newest frame.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Frame>(1);
         let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
