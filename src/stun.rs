@@ -1,6 +1,7 @@
 //! Minimal STUN (RFC 5389) Binding client: asks a public server which address:port
 //! our UDP socket appears as from the internet (the "server reflexive" address).
 
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -55,7 +56,12 @@ impl Stun {
         let mut buf = [0u8; 512];
         let _ = tokio::time::timeout(timeout, async {
             while answers.len() < self.servers.len() {
-                let Ok((len, source)) = socket.recv_from(&mut buf).await else { return };
+                let (len, source) = match socket.recv_from(&mut buf).await {
+                    Ok(received) => received,
+                    // Windows reports an earlier send to a closed port here; the socket still works.
+                    Err(error) if error.kind() == ErrorKind::ConnectionReset => continue,
+                    Err(_) => return,
+                };
                 let Some(public) = self.parse(&buf[..len], source) else { continue };
                 if !answers.iter().any(|(server, _)| *server == source) {
                     answers.push((source, public));
@@ -123,21 +129,49 @@ fn parse_xor_mapped_address(value: &[u8], transaction_id: [u8; 12]) -> Option<So
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_xor_mapped_ipv4_response() {
-        let transaction_id = [7u8; 12];
-        let public = SocketAddr::from(([203, 0, 113, 9], 54321));
-
+    fn binding_response(transaction_id: [u8; 12], ip: Ipv4Addr, port: u16) -> Vec<u8> {
         let mut response = binding_request(transaction_id).to_vec();
         response[0..2].copy_from_slice(&BINDING_SUCCESS.to_be_bytes());
         response[2..4].copy_from_slice(&12u16.to_be_bytes());
         response.extend_from_slice(&XOR_MAPPED_ADDRESS.to_be_bytes());
         response.extend_from_slice(&8u16.to_be_bytes());
         response.extend_from_slice(&[0, 0x01]);
-        response.extend_from_slice(&(54321u16 ^ (MAGIC_COOKIE >> 16) as u16).to_be_bytes());
-        response.extend_from_slice(&(u32::from(Ipv4Addr::new(203, 0, 113, 9)) ^ MAGIC_COOKIE).to_be_bytes());
+        response.extend_from_slice(&(port ^ (MAGIC_COOKIE >> 16) as u16).to_be_bytes());
+        response.extend_from_slice(&(u32::from(ip) ^ MAGIC_COOKIE).to_be_bytes());
+        response
+    }
+
+    #[test]
+    fn parses_xor_mapped_ipv4_response() {
+        let transaction_id = [7u8; 12];
+        let public = SocketAddr::from(([203, 0, 113, 9], 54321));
+        let response = binding_response(transaction_id, Ipv4Addr::new(203, 0, 113, 9), 54321);
 
         assert_eq!(parse_binding_response(&response, transaction_id), Some(public));
         assert_eq!(parse_binding_response(&response, [8u8; 12]), None);
+    }
+
+    /// On Windows the closed port makes the next receive fail with ConnectionReset (10054).
+    #[tokio::test]
+    async fn discover_survives_a_closed_port() {
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let transaction_id = [7u8; 12];
+        let stun = Stun { servers: vec![closed_addr, server.local_addr().unwrap()], transaction_id };
+        let answer_late = async {
+            let mut buf = [0u8; 512];
+            let (_, source) = server.recv_from(&mut buf).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let response = binding_response(transaction_id, Ipv4Addr::new(203, 0, 113, 9), 54321);
+            server.send_to(&response, source).await.unwrap();
+        };
+
+        client.writable().await.unwrap();
+        let (answers, ()) = tokio::join!(stun.discover(&client, Duration::from_secs(2)), answer_late);
+        assert_eq!(answers, [SocketAddr::from(([203, 0, 113, 9], 54321))]);
     }
 }

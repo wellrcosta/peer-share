@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -124,10 +125,12 @@ async fn run(
     loop {
         let deadline = net.drive().min(next_retry).min(next_stun);
         tokio::select! {
-            received = socket.recv_from(&mut buf) => {
-                let (len, source) = received.context("receiving from UDP socket")?;
-                net.handle_packet(&buf[..len], source);
-            }
+            received = socket.recv_from(&mut buf) => match received {
+                Ok((len, source)) => net.handle_packet(&buf[..len], source),
+                // Windows reports an earlier send to a closed port here; the socket still works.
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+                Err(error) => return Err(error).context("receiving from UDP socket"),
+            },
             received = recv_if_open(socket6.as_deref(), &mut buf6) => {
                 // IPv6 is a bonus path: a failing socket must not take the room down.
                 if let Ok((len, source)) = received {
