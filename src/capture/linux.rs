@@ -1,21 +1,37 @@
 //! Screen and camera capture on Linux through the XDG ScreenCast and Camera portals + PipeWire
 //! (works on Wayland and X11).
 
+use std::cell::RefCell;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
+use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::thread;
 
 use anyhow::{Context, Result, anyhow};
-use ashpd::desktop::PersistMode;
+use ashpd::desktop::{PersistMode, Session};
 use ashpd::desktop::camera::Camera;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use pipewire as pw;
 use pw::spa;
 use pw::spa::param::video::VideoFormat;
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
 
 use super::{Frame, Source};
 
 const BYTES_PER_PIXEL: usize = 4;
+
+/// Lives as long as the app: ashpd keeps one global D-Bus connection, served by the runtime that
+/// first opened it. With a runtime per share, every share after the first waited forever.
+static PORTAL_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("portal")
+        .enable_all()
+        .build()
+        .expect("failed to start the portal runtime")
+});
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -26,11 +42,13 @@ enum Kind {
 /// Stops the capture when dropped.
 pub struct CaptureHandle {
     quit: pw::channel::Sender<()>,
+    /// Closes the system picker, if still open, when dropped.
+    _picker: oneshot::Sender<()>,
 }
 
 impl Drop for CaptureHandle {
     fn drop(&mut self) {
-        // Not joined on purpose: the thread may still be blocked in the portal picker.
+        // Not joined on purpose: the thread may still be waiting for the portal.
         let _ = self.quit.send(());
     }
 }
@@ -68,28 +86,38 @@ fn spawn(
     on_error: impl Fn(String) + Send + 'static,
 ) -> CaptureHandle {
     let (quit_tx, quit_rx) = pw::channel::channel();
+    let (picker_tx, picker_rx) = oneshot::channel();
     thread::Builder::new()
         .name("capture".into())
         .spawn(move || {
-            if let Err(error) = run(kind, frames, recycled, quit_rx) {
+            if let Err(error) = run(kind, frames, recycled, quit_rx, picker_rx) {
                 on_error(format!("{error:#}"));
             }
         })
         .expect("failed to spawn capture thread");
-    CaptureHandle { quit: quit_tx }
+    CaptureHandle { quit: quit_tx, _picker: picker_tx }
 }
 
-fn run(kind: Kind, frames: SyncSender<Frame>, recycled: Receiver<Vec<u8>>, quit: pw::channel::Receiver<()>) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+fn run(
+    kind: Kind,
+    frames: SyncSender<Frame>,
+    recycled: Receiver<Vec<u8>>,
+    quit: pw::channel::Receiver<()>,
+    stopped: oneshot::Receiver<()>,
+) -> Result<()> {
     match kind {
         Kind::Screen => {
-            // The portal session must outlive the PipeWire stream, so keep it in scope.
-            let (_proxy, _session, node_id, fd) = runtime.block_on(open_portal())?;
-            stream_frames(kind, Some(node_id), fd, frames, recycled, quit)
+            let Some((session, node_id, fd)) = PORTAL_RUNTIME.block_on(open_portal(stopped))? else {
+                return Ok(());
+            };
+            let result = stream_frames(kind, Some(node_id), fd, frames, recycled, quit);
+            // Without this the desktop keeps recording: the D-Bus connection outlives the share.
+            let _ = PORTAL_RUNTIME.block_on(session.close());
+            result
         }
         // The camera remote only holds cameras; PipeWire links us to the default one.
         Kind::Camera => {
-            let fd = runtime.block_on(open_camera_portal())?;
+            let fd = PORTAL_RUNTIME.block_on(open_camera_portal())?;
             stream_frames(kind, None, fd, frames, recycled, quit)
         }
     }
@@ -104,12 +132,25 @@ async fn open_camera_portal() -> Result<OwnedFd> {
     Ok(camera.open_pipe_wire_remote(Default::default()).await?)
 }
 
-async fn open_portal() -> Result<(Screencast, ashpd::desktop::Session<Screencast>, u32, OwnedFd)> {
-    let proxy = Screencast::new().await?;
+/// Returns None when the share was stopped with the picker still open.
+async fn open_portal(stopped: oneshot::Receiver<()>) -> Result<Option<(Session<Screencast>, u32, OwnedFd)>> {
+    let proxy = Screencast::new().await.context("screen sharing portal unavailable")?;
     let session = proxy.create_session(Default::default()).await?;
+    let picked = tokio::select! {
+        biased;
+        _ = stopped => Ok(None),
+        picked = pick_screen(&proxy, &session) => picked.map(Some),
+    };
+    if !matches!(picked, Ok(Some(_))) {
+        let _ = session.close().await;
+    }
+    Ok(picked?.map(|(node_id, fd)| (session, node_id, fd)))
+}
+
+async fn pick_screen(proxy: &Screencast, session: &Session<Screencast>) -> Result<(u32, OwnedFd)> {
     proxy
         .select_sources(
-            &session,
+            session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(CursorMode::EMBEDDED)
                 .set_sources(SourceType::MONITOR | SourceType::WINDOW)
@@ -119,7 +160,7 @@ async fn open_portal() -> Result<(Screencast, ashpd::desktop::Session<Screencast
         .await?;
 
     let response = proxy
-        .start(&session, None, Default::default())
+        .start(session, None, Default::default())
         .await?
         .response()
         .context("screen selection was cancelled")?;
@@ -128,8 +169,8 @@ async fn open_portal() -> Result<(Screencast, ashpd::desktop::Session<Screencast
         .first()
         .ok_or_else(|| anyhow!("no screen selected"))?
         .pipe_wire_node_id();
-    let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
-    Ok((proxy, session, node_id, fd))
+    let fd = proxy.open_pipe_wire_remote(session, Default::default()).await?;
+    Ok((node_id, fd))
 }
 
 struct StreamState {
@@ -185,9 +226,14 @@ fn stream_frames(
     };
 
     let ended_loop = main_loop.downgrade();
+    let stream_error = Rc::new(RefCell::new(None));
+    let error_slot = stream_error.clone();
     let _listener = stream
         .add_local_listener_with_user_data(state)
         .state_changed(move |_, _, _, new| {
+            if let pw::stream::StreamState::Error(message) = &new {
+                *error_slot.borrow_mut() = Some(message.clone());
+            }
             let ended = matches!(new, pw::stream::StreamState::Unconnected | pw::stream::StreamState::Error(_));
             if ended && let Some(main_loop) = ended_loop.upgrade() {
                 main_loop.quit();
@@ -213,7 +259,10 @@ fn stream_frames(
     )?;
 
     main_loop.run();
-    Ok(())
+    match stream_error.take() {
+        Some(message) => Err(anyhow!("screen or camera stream failed: {message}")),
+        None => Ok(()),
+    }
 }
 
 fn on_format_changed(_: &pw::stream::Stream, state: &mut StreamState, id: u32, param: Option<&spa::pod::Pod>) {
@@ -375,6 +424,23 @@ mod tests {
         let frame = frame.unwrap_or_else(|_| panic!("no camera frame within 10 s: {error:?}"));
         assert_eq!(frame.data.len(), frame.width as usize * frame.height as usize * 4);
         println!("camera frame {}x{}", frame.width, frame.height);
+    }
+
+    #[test]
+    #[ignore = "needs a desktop session with the screen sharing portal"]
+    fn portal_answers_again_after_the_first_share_ended() {
+        for attempt in 1..=2 {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            // Stopped before the picker: opens and closes a portal session without user input.
+            std::thread::spawn(move || {
+                let (stop, stopped) = tokio::sync::oneshot::channel();
+                drop(stop);
+                let opened = super::PORTAL_RUNTIME.block_on(super::open_portal(stopped));
+                done_tx.send(opened.map(|_| ())).unwrap();
+            });
+            let result = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+            result.unwrap_or_else(|_| panic!("portal hung on attempt {attempt}")).unwrap();
+        }
     }
 
     #[test]
